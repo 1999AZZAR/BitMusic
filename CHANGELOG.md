@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to BitMusic are documented here.
+
+## [1.4.5] - 2026-12-14
+
+### Fixed
+
+- **Audio analysis:** fixed-rate analysis now receives 11,025 Hz and 22,050 Hz PCM instead of the source sample rate, restoring correct Automix beat grids, keys, cue positions and seeks.
+- **Multichannel playback:** the decoder now passes `AVFrame.extended_data()` to the resampler, preventing native out-of-bounds reads for planar audio with more than eight channels.
+- **Audio cache reliability:** downloads are written to a temporary `.part` file, checked for the stated length, then atomically moved into place. Interrupted downloads no longer become permanent truncated playback sources.
+- **Audio cache bounds:** enforced the configured cache budget while downloading, added LRU eviction and serialized cache writers. Oversized or endless responses are rejected instead of filling the filesystem.
+- **Manifest caching:** HLS/DASH manifests are no longer cached as whole audio files. Stale cache entries fall back to the original network source instead of breaking replay.
+- **Listen Together locking:** WebSocket frames are built under the party lock and sent after unlocking, so a stalled client cannot freeze every party. Sweeps no longer hold the store lock while taking party locks.
+- **Listen Together reconnects:** reconnecting a device no longer marks the live member offline or schedules the party for deletion.
+- **Listen Together queue growth:** played queue history is now capped by `JAM_MAX_HISTORY_LENGTH` (default 100), preventing unbounded memory and broadcast growth during long parties.
+- **Invite landing page:** validated `Host` and `X-Forwarded-Proto` values before reflecting them into invite deep links and scripts.
+
+### Security
+
+- **Discord gateway:** `RESUME` payloads are redacted from logs, matching `IDENTIFY`, so the account token is no longer written to application logs.
+- **PoToken WebView:** request keys are generated from a counter instead of interpolating the caller-supplied identifier into page JavaScript.
+- **Credential storage:** Google and Spotify session credentials use Windows DPAPI, macOS Keychain or Linux Secret Service where available, with migration of legacy plaintext preference entries.
+
+### Changed
+
+- Version base bumped to `1.4.5`.
+- Added this changelog.

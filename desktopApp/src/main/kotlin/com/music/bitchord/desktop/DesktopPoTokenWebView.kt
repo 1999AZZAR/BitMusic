@@ -252,7 +252,9 @@ class DesktopPoTokenWebView private constructor(
         if (isDead || closed) {
             throw PoTokenException("PoToken WebView is dead/closed — instance must be recreated")
         }
-        val requestKey = "$identifier#${requestCounter.incrementAndGet()}"
+        // Counter-only key: it is interpolated into the page's JavaScript and only needs to be
+        // unique. The caller's identifier travels as a numeric Uint8Array instead.
+        val requestKey = requestCounter.incrementAndGet().toString()
         return try {
             withTimeout(GENERATE_TIMEOUT_MS) {
                 generatePoTokenInternal(identifier, requestKey)

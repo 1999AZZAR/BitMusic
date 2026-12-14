@@ -61,20 +61,23 @@ func (h *Hub) Attach(code, memberId string, conn *websocket.Conn) *SafeConn {
 	return sc
 }
 
-func (h *Hub) Detach(code, memberId string, sc *SafeConn) {
+func (h *Hub) Detach(code, memberId string, sc *SafeConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	room, ok := h.sockets[code]
 	if !ok {
-		return
+		return false
 	}
-	if room[memberId] == sc {
-		delete(room, memberId)
+	if room[memberId] != sc {
+		// A newer connection has already replaced this one; its handler owns the member now.
+		return false
 	}
+	delete(room, memberId)
 	if len(room) == 0 {
 		delete(h.sockets, code)
 	}
+	return true
 }
 
 func (h *Hub) DropParty(code string) {
@@ -130,13 +133,23 @@ func (h *Hub) Send(code, memberId string, payload interface{}) {
 	}
 }
 
-func (h *Hub) CloseMember(code, memberId string) {
+// SendAndClose delivers a last frame and then closes the member's socket. The write happens off
+// the caller's lock: a listener that stopped reading must not hold up the party while this runs.
+func (h *Hub) SendAndClose(code, memberId string, payload interface{}) {
 	h.mu.RLock()
 	room := h.sockets[code]
 	var target *SafeConn
-	if room != nil { target = room[memberId] }
+	if room != nil {
+		target = room[memberId]
+	}
 	h.mu.RUnlock()
-	if target != nil { _ = target.Close() }
+	if target == nil {
+		return
+	}
+	go func() {
+		_ = target.WriteJSON(payload)
+		_ = target.Close()
+	}()
 }
 
 func (h *Hub) Broadcast(code string, payload interface{}, skipMemberId string) {

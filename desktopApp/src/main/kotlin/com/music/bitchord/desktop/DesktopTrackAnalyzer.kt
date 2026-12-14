@@ -44,7 +44,7 @@ internal class DesktopTrackAnalyzer(
     }
 
     /** Analyses kept between runs, so a track measured yesterday is not measured again today. */
-    private val store = AnalysisStore { DesktopAnalysisRuntime.analysisHome() }
+    private val store = AnalysisStore({ DesktopAnalysisRuntime.analysisHome() }, schemaVersion = 2)
 
     /** Keep only recent analyses in RAM; the durable store remains the source of truth. */
     private val results = DesktopByteBudgetLru<TrackAnalysis>(ANALYSIS_CACHE_BYTES, ::analysisBytes)
@@ -236,6 +236,9 @@ internal class DesktopTrackAnalyzer(
             requested = DesktopPcmFormat(rate.toInt(), channels = 1, bytesPerSample = 4, isFloat = true),
             windowed = stream.windowedReads,
             transport = stream.transport,
+            // The analyzers are fixed-rate; the decoder must deliver that rate rather than the
+            // file's own. Playback keeps the source rate for its per-deck converter.
+            preserveSourceRate = false,
         )
         if (opened.isFailure) {
             decoder.close()

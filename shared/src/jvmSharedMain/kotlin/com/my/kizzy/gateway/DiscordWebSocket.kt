@@ -474,8 +474,10 @@ open class DiscordWebSocket(
                 d = json.encodeToJsonElement(d),
             ),
         )
-        if (op == IDENTIFY) {
-            logger.info("Gateway sending payload: [REDACTED IDENTIFY PAYLOAD]")
+        if (op == IDENTIFY || op == RESUME) {
+            // RESUME carries the same account token as IDENTIFY; logging it would expose a
+            // reusable credential in any captured application log.
+            logger.info("Gateway sending payload: [REDACTED ${op.name} PAYLOAD]")
         } else {
             logger.info("Gateway sending payload: $payload")
         }

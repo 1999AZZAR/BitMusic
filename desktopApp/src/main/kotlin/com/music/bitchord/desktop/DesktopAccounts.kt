@@ -48,6 +48,8 @@ internal object DesktopAccounts {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val persistence get() = DesktopPersistence()
+    /** Avoid retrying a failed legacy-credential migration on every account load. */
+    private val migrationAttempted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     fun accounts(): List<DesktopGoogleAccount> {
         val raw = DesktopPreferenceChunks.read(persistence.preferences, KEY_ACCOUNTS) ?: return emptyList()
@@ -328,10 +330,23 @@ internal object DesktopAccounts {
         }
     }
 
-    fun cookieOf(accountId: String): String? =
-        DesktopSecretStore.lookup(attributesFor(accountId))?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
-            ?: DesktopPreferenceChunks.read(persistence.preferences, cookieFallbackKey(accountId))
-                ?.takeIf { it.isNotBlank() }
+    fun cookieOf(accountId: String): String? {
+        val attributes = attributesFor(accountId)
+        DesktopSecretStore.lookup(attributes)?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }?.let { return it }
+        val legacy = DesktopPreferenceChunks.read(persistence.preferences, cookieFallbackKey(accountId))
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        // Move an older plaintext fallback into the platform store when one is reachable.
+        if (migrationAttempted.add(accountId) && DesktopSecretStore.store(
+                label = DesktopStrings["d_bitchord_youtube_music_session", "BitMusic — YouTube Music session"],
+                attributes = attributes,
+                secret = legacy.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            persistence.saveString(cookieFallbackKey(accountId), "")
+        }
+        return legacy
+    }
 
     private fun cookieFallbackKey(accountId: String) = "google_cookie_$accountId"
 
