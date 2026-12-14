@@ -28,15 +28,15 @@ import (
 )
 
 var (
-	store    = party.NewPartyStore()
-	hubInst  = hub.NewHub()
-	createLimiter = newIPRateLimiter(time.Minute, config.CreateRatePerMinute, config.RateLimitMaxEntries)
+	store           = party.NewPartyStore()
+	hubInst         = hub.NewHub()
+	createLimiter   = newIPRateLimiter(time.Minute, config.CreateRatePerMinute, config.RateLimitMaxEntries)
 	presenceTracker = presence.NewTracker(
 		time.Duration(config.PresenceIntervalSec+config.PresenceGraceSec)*time.Second,
 		config.PresenceMaxEntries,
 	)
 	presenceLimiter = newIPRateLimiter(time.Minute, config.PresencePingsPerMinute, config.PresenceRateLimitMaxIPs)
-	upgrader = websocket.Upgrader{
+	upgrader        = websocket.Upgrader{
 		// Answered only to a browser that offered it with its token (see
 		// parseSocketToken); a native client offers no subprotocol and gets none.
 		Subprotocols: []string{socketProtocol},
@@ -250,10 +250,10 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]interface{}{
-		"service":    "bitchord-listen-together",
-		"members":    store.MemberCount(),
-		"parties":    store.Len(),
-		"serverMs":   clock.NowMs(),
+		"service":  "bitchord-listen-together",
+		"members":  store.MemberCount(),
+		"parties":  store.Len(),
+		"serverMs": clock.NowMs(),
 	})
 }
 
@@ -356,7 +356,9 @@ func handleCreateParty(w http.ResponseWriter, r *http.Request) {
 	}
 
 	maxMembers := 5
-	if req.MaxMembers != nil { maxMembers = *req.MaxMembers }
+	if req.MaxMembers != nil {
+		maxMembers = *req.MaxMembers
+	}
 	p, err := store.CreateWithLimits(config.MaxParties, maxMembers)
 	if err != nil {
 		if pe, ok := err.(*party.PartyError); ok {
@@ -791,15 +793,26 @@ func requestOrigin(r *http.Request) string {
 		proto = "https"
 	}
 	if config.TrustProxy {
-		if forwardedProto := r.Header.Get("X-Forwarded-Proto"); forwardedProto != "" {
-			proto = strings.TrimSpace(strings.Split(forwardedProto, ",")[0])
+		if forwardedProto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); forwardedProto == "http" || forwardedProto == "https" {
+			proto = forwardedProto
 		}
 	}
-	host := r.Host
-	if host == "" {
+	host := strings.TrimSpace(r.Host)
+	if !isSafeHost(host) {
 		host = "localhost"
 	}
 	return fmt.Sprintf("%s://%s", proto, host)
+}
+
+// isSafeHost keeps requestOrigin from reflecting a Host header into the invite page's URL and
+// JavaScript literals. Only a plain host[:port] (or bracketed IPv6) is accepted.
+func isSafeHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "\"'<>\\` \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse("http://" + host)
+	return err == nil && parsed.User == nil && parsed.Path == "" &&
+		parsed.RawQuery == "" && parsed.Fragment == "" && parsed.Host == host
 }
 
 func handleInviteLanding(w http.ResponseWriter, r *http.Request) {
@@ -886,14 +899,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(config.WebSocketMaxBytes)
 	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(config.ConnectionIdleMs) * time.Millisecond))
 
-	p.Lock()
-	p.MarkConnected(member, true)
-	p.Unlock()
-
 	sc := hubInst.Attach(p.Code, member.MemberId, conn)
 
-	// Send welcome frame
+	// Attach before marking connected: replacing a live socket closes the old handler, whose
+	// defer must see the newer connection in the hub and leave the member online.
 	p.Lock()
+	p.MarkConnected(member, true)
 	welcome := map[string]interface{}{
 		"type":     protocol.FrameWelcome,
 		"you":      member.ToWire(),
@@ -908,8 +919,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Read loop
 	defer func() {
-		hubInst.Detach(p.Code, member.MemberId, sc)
+		removed := hubInst.Detach(p.Code, member.MemberId, sc)
 		_ = sc.Close()
+		if !removed {
+			return
+		}
 
 		p.Lock()
 		p.MarkConnected(member, false)
@@ -935,12 +949,19 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 		return
 	}
 
+	// Frames are built while the party is locked, then sent after it is released. A socket that
+	// has stopped reading must not pin the party lock for its write deadline: that is what the
+	// heartbeat sweeper would otherwise wait on while it holds the store lock.
+	var reply map[string]interface{}
+	var broadcasts []map[string]interface{}
+
 	p.Lock()
-	defer p.Unlock()
 	if !p.SpendFrameBudget(member) {
-		_ = sc.WriteJSON(map[string]interface{}{
+		reply = map[string]interface{}{
 			"type": protocol.FrameError, "error": "rate_limited", "message": "Too many messages at once.",
-		})
+		}
+		p.Unlock()
+		_ = sc.WriteJSON(reply)
 		return
 	}
 
@@ -948,17 +969,17 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 
 	switch kind {
 	case protocol.FramePing:
-		_ = sc.WriteJSON(map[string]interface{}{
+		reply = map[string]interface{}{
 			"type":     protocol.FramePong,
 			"clientMs": frame["clientMs"],
 			"serverMs": clock.NowMs(),
-		})
+		}
 
 	case protocol.FrameSync:
-		_ = sc.WriteJSON(stateFrame(p))
+		reply = stateFrame(p)
 
 	case protocol.FrameSyncQueue:
-		_ = sc.WriteJSON(queueFrame(p))
+		reply = queueFrame(p)
 
 	case protocol.FrameReport:
 		// Playhead position report from client for monitoring
@@ -971,12 +992,12 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 
 	case protocol.FrameControl:
 		if !p.SpendControlBudget(member) {
-			_ = sc.WriteJSON(map[string]interface{}{
+			reply = map[string]interface{}{
 				"type":    protocol.FrameError,
 				"error":   "rate_limited",
 				"message": "Too many controls at once.",
-			})
-			return
+			}
+			break
 		}
 
 		queueBefore := p.Playback.QueueSeq
@@ -986,22 +1007,30 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 			p.Touch()
 			// If queue changed, broadcast queue first
 			if p.Playback.QueueSeq != queueBefore {
-				hubInst.Broadcast(p.Code, queueFrame(p), "")
+				broadcasts = append(broadcasts, queueFrame(p))
 			}
-			hubInst.Broadcast(p.Code, stateFrame(p), "")
+			broadcasts = append(broadcasts, stateFrame(p))
 			if action == protocol.ActionKick ||
 				action == protocol.ActionSetMaxMembers ||
 				action == protocol.ActionSetHostOnlyControl {
-				hubInst.Broadcast(p.Code, membersFrame(p), "")
+				broadcasts = append(broadcasts, membersFrame(p))
 			}
-			hubInst.Broadcast(p.Code, activityFrame(member, action, frame), "")
+			broadcasts = append(broadcasts, activityFrame(member, action, frame))
 		} else if errCode != "" {
-			_ = sc.WriteJSON(map[string]interface{}{
+			reply = map[string]interface{}{
 				"type":    protocol.FrameError,
 				"error":   errCode,
 				"message": errMsg,
-			})
+			}
 		}
+	}
+	p.Unlock()
+
+	if reply != nil {
+		_ = sc.WriteJSON(reply)
+	}
+	for _, payload := range broadcasts {
+		hubInst.Broadcast(p.Code, payload, "")
 	}
 }
 
@@ -1153,7 +1182,9 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 
 	case protocol.ActionSetMaxMembers:
 		value, ok := frame["maxMembers"].(float64)
-		if !ok { return false, "invalid_capacity", "Choose a party size between 2 and 10." }
+		if !ok {
+			return false, "invalid_capacity", "Choose a party size between 2 and 10."
+		}
 		if err := p.SetMaxMembers(member, int(value)); err != nil {
 			pe := err.(*party.PartyError)
 			return false, pe.Code, pe.Message
@@ -1181,15 +1212,20 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 
 	case protocol.ActionKick:
 		targetID, _ := frame["memberId"].(string)
-		if !member.IsHost { return false, "host_only", "Only the host can remove listeners." }
-		if targetID == "" || targetID == member.MemberId { return false, "invalid_member", "Choose another listener to remove." }
-		if p.Remove(targetID) == nil { return false, "not_found", "That listener is no longer in this party." }
-		hubInst.Send(p.Code, targetID, map[string]interface{}{
+		if !member.IsHost {
+			return false, "host_only", "Only the host can remove listeners."
+		}
+		if targetID == "" || targetID == member.MemberId {
+			return false, "invalid_member", "Choose another listener to remove."
+		}
+		if p.Remove(targetID) == nil {
+			return false, "not_found", "That listener is no longer in this party."
+		}
+		hubInst.SendAndClose(p.Code, targetID, map[string]interface{}{
 			"type":    protocol.FrameBye,
 			"reason":  "kicked",
 			"message": "The host removed you from this party.",
 		})
-		hubInst.CloseMember(p.Code, targetID)
 		return true, "", ""
 
 	default:
@@ -1216,27 +1252,46 @@ func activityFrame(member *party.Member, action string, frame map[string]interfa
 	}
 	switch action {
 	case protocol.ActionSetTrack:
-		if title := trackTitle(frame["track"]); title != "" { detail = "Changed the song to \"" + title + "\"" }
+		if title := trackTitle(frame["track"]); title != "" {
+			detail = "Changed the song to \"" + title + "\""
+		}
 	case protocol.ActionQueueAdd:
 		if tracks, ok := frame["tracks"].([]interface{}); ok && len(tracks) > 0 {
 			title := trackTitle(tracks[0])
 			if title != "" {
-				if len(tracks) == 1 { detail = "Added \"" + title + "\" to the queue" } else { detail = fmt.Sprintf("Added \"%s\" and %d more to the queue", title, len(tracks)-1) }
+				if len(tracks) == 1 {
+					detail = "Added \"" + title + "\" to the queue"
+				} else {
+					detail = fmt.Sprintf("Added \"%s\" and %d more to the queue", title, len(tracks)-1)
+				}
 			}
 		}
 	case protocol.ActionSetQueue:
-		if tracks, ok := frame["queue"].([]interface{}); ok { detail = fmt.Sprintf("Replaced the queue with %d tracks", len(tracks)) }
-	case protocol.ActionQueueRemove: detail = "Removed a track from the queue"
-	case protocol.ActionQueueClear: detail = "Cleared upcoming tracks"
-	case protocol.ActionQueueMove: detail = "Reordered the upcoming queue"
-	case protocol.ActionNext: detail = "Skipped to the next song"
-	case protocol.ActionPrevious: detail = "Went back to the previous song"
-	case protocol.ActionPlay: detail = "Started playback"
-	case protocol.ActionPause: detail = "Paused playback"
-	case protocol.ActionSeek: detail = "Changed the playback position"
-	case protocol.ActionKick: detail = "Removed a listener from the party"
-	case protocol.ActionSetMaxMembers: detail = "Changed the party size"
-	case protocol.ActionSetAutoplay: detail = "Changed AutoPlay"
+		if tracks, ok := frame["queue"].([]interface{}); ok {
+			detail = fmt.Sprintf("Replaced the queue with %d tracks", len(tracks))
+		}
+	case protocol.ActionQueueRemove:
+		detail = "Removed a track from the queue"
+	case protocol.ActionQueueClear:
+		detail = "Cleared upcoming tracks"
+	case protocol.ActionQueueMove:
+		detail = "Reordered the upcoming queue"
+	case protocol.ActionNext:
+		detail = "Skipped to the next song"
+	case protocol.ActionPrevious:
+		detail = "Went back to the previous song"
+	case protocol.ActionPlay:
+		detail = "Started playback"
+	case protocol.ActionPause:
+		detail = "Paused playback"
+	case protocol.ActionSeek:
+		detail = "Changed the playback position"
+	case protocol.ActionKick:
+		detail = "Removed a listener from the party"
+	case protocol.ActionSetMaxMembers:
+		detail = "Changed the party size"
+	case protocol.ActionSetAutoplay:
+		detail = "Changed AutoPlay"
 	}
 	return map[string]interface{}{"type": protocol.FrameActivity, "action": action, "by": member.DisplayName, "detail": detail, "atMs": clock.NowMs()}
 }

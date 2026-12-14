@@ -88,11 +88,11 @@ For detailed platform guides and release packaging instructions, see:
 
 ## Branch & Release Model
 
-BitMusic uses a branch-aware versioning model. The current release base is `1.4.4`:
+BitMusic uses a branch-aware versioning model. The current release base is `1.4.5`:
 
-- `master`: Production release-ready code (`1.4.4`).
-- `staging`: Ongoing development branch (`1.4.4-beta-0`, `-beta-1`, ...).
-- `feature/<name>`: New feature branches created off `staging` (`1.4.4-beta-<name>-0`).
+- `master`: Production release-ready code (`1.4.5`).
+- `staging`: Ongoing development branch (`1.4.5-beta-0`, `-beta-1`, ...).
+- `feature/<name>`: New feature branches created off `staging` (`1.4.5-beta-<name>-0`).
 
 All contributions merge into `staging` via pull request before promotion to `master`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -300,12 +300,15 @@ class DesktopPlaybackEngine(
         withContext(Dispatchers.IO) {
             // Universal audio cache: prefer an already-cached copy for non-YouTube streams, so
             // replay is instant and works offline. Falls through to the network stream otherwise.
-            val cachedPath = if (DesktopAudioCache.isCacheable(stream.url)) {
+            // A manifest is an index, not the audio: its relative segments would resolve against
+            // the cache directory, so only whole-file streams are cached.
+            val cacheable = DesktopAudioCache.isCacheable(stream.url) && !DesktopManifestDownload.isManifest(stream)
+            val cachedPath = if (cacheable) {
                 DesktopAudioCache.existing(stream.url)?.toAbsolutePath()?.toString()
             } else null
             val urlToOpen = cachedPath ?: stream.url
-            val decoder = DesktopAudioDecoder()
-            decoder.open(
+            var decoder = DesktopAudioDecoder()
+            var opened = decoder.open(
                 url = urlToOpen,
                 headers = if (cachedPath != null) emptyMap() else stream.headers,
                 // Float throughout: the processors work in it and the sink converts once, at the
@@ -313,10 +316,25 @@ class DesktopPlaybackEngine(
                 requested = DesktopPcmFormat(44_100, 2, bytesPerSample = 4, isFloat = true),
                 windowed = if (cachedPath != null) false else stream.windowedReads,
                 transport = if (cachedPath != null) null else stream.transport,
-            ).map {
+            )
+            if (opened.isFailure && cachedPath != null) {
+                // A half-written or stale cache entry must not turn a playable stream into a
+                // failure: drop it and reopen the original source.
+                decoder.close()
+                DesktopAudioCache.discard(stream.url)
+                decoder = DesktopAudioDecoder()
+                opened = decoder.open(
+                    url = stream.url,
+                    headers = stream.headers,
+                    requested = DesktopPcmFormat(44_100, 2, bytesPerSample = 4, isFloat = true),
+                    windowed = stream.windowedReads,
+                    transport = stream.transport,
+                )
+            }
+            opened.map {
                 if (startAtMs > 0) decoder.seek(startAtMs * 1_000)
                 // Cache the stream in the background for next time, without blocking playback.
-                if (cachedPath == null && DesktopAudioCache.isCacheable(stream.url)) {
+                if (cachedPath == null && cacheable) {
                     scope.launch(Dispatchers.IO) {
                         DesktopAudioCache.fileFor(stream.url, stream.headers)
                     }

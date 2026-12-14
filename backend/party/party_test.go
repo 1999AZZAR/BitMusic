@@ -121,6 +121,27 @@ func TestQueueUpcoming25Limit(t *testing.T) {
 	}
 }
 
+func TestQueueHistoryIsBounded(t *testing.T) {
+	ps := NewPlaybackState()
+	total := config.MaxHistoryLength*2 + 5
+	queue := make([]*Track, total)
+	for i := range queue {
+		queue[i] = &Track{VideoId: fmt.Sprintf("track_%d", i)}
+	}
+	last := total - 1
+	ps.SetQueue(nil, queue, last)
+
+	if len(ps.Queue) > config.MaxHistoryLength+1 {
+		t.Fatalf("queue kept %d tracks, want at most %d", len(ps.Queue), config.MaxHistoryLength+1)
+	}
+	if ps.QueueIndex != config.MaxHistoryLength {
+		t.Fatalf("queue index = %d, want %d", ps.QueueIndex, config.MaxHistoryLength)
+	}
+	if ps.Queue[ps.QueueIndex].VideoId != queue[last].VideoId {
+		t.Fatalf("current track moved: got %s", ps.Queue[ps.QueueIndex].VideoId)
+	}
+}
+
 func TestQueueRemoveAndClear(t *testing.T) {
 	ps := NewPlaybackState()
 	current := &Track{VideoId: "curr", Title: "Current"}

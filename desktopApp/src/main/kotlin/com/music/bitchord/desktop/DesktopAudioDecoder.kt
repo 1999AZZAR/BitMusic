@@ -142,6 +142,12 @@ internal class DesktopAudioDecoder : DesktopSampleSource {
         windowed: Boolean = false,
         /** Explicit demuxer for an extensionless add-on manifest. */
         transport: String? = null,
+        /**
+         * Keep the source's own sample rate instead of resampling to [requested]. Playback relies
+         * on this so its rate converter can follow whatever each deck holds; fixed-rate analysis
+         * passes false so the decoder delivers the rate its analyzer expects.
+         */
+        preserveSourceRate: Boolean = true,
     ): Result<Unit> = runCatching {
         av_log_set_level(AV_LOG_ERROR)
         ensureNetwork()
@@ -211,7 +217,9 @@ internal class DesktopAudioDecoder : DesktopSampleSource {
             else -> null
         }
 
-        outputFormat = requested.copy(sampleRate = context.sample_rate())
+        outputFormat = requested.copy(
+            sampleRate = if (preserveSourceRate) context.sample_rate() else requested.sampleRate,
+        )
         measuredFormat = measure(decoder.name()?.string, context, opened)
         resampler = buildResampler(context, outputFormat)
         packet = av_packet_alloc()
@@ -408,7 +416,9 @@ internal class DesktopAudioDecoder : DesktopSampleSource {
         ensureOutputCapacity(capacity, target)
         val planes = outputPlanes ?: return null
 
-        val produced = swr_convert(swr, planes, capacity, decoded.data(), decoded.nb_samples())
+        // extended_data() also covers planar layouts with more than the eight pointers in
+        // data[8]; passing data() there makes the resampler read AVFrame fields as channels.
+        val produced = swr_convert(swr, planes, capacity, decoded.extended_data(), decoded.nb_samples())
         if (produced <= 0) return ByteArray(0)
 
         val stamp = decoded.best_effort_timestamp().takeIf { it != AV_NOPTS_VALUE } ?: decoded.pts()

@@ -5,6 +5,10 @@ import org.freedesktop.dbus.DBusPath
 import org.freedesktop.dbus.connections.impl.DBusConnection
 import org.freedesktop.dbus.connections.impl.DBusConnectionBuilder
 import org.freedesktop.dbus.types.Variant
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 /** The platform's own password store, for the credentials this app holds. */
 internal object DesktopSecretStore {
@@ -38,21 +42,26 @@ internal object DesktopSecretStore {
     }
 
     /** The first secret stored under [attributes], as bytes. */
-    fun lookup(attributes: Map<String, String>): ByteArray? = withService { _, service, session ->
-        val found = service.SearchItems(attributes)
-        val items = buildList {
-            addAll(found.unlocked)
-            if (found.locked.isNotEmpty()) {
-                runCatching { service.Unlock(found.locked) }.getOrNull()?.let { addAll(it.unlocked) }
+    fun lookup(attributes: Map<String, String>): ByteArray? = when {
+        DesktopPlatform.isLinux -> withService { _, service, session ->
+            val found = service.SearchItems(attributes)
+            val items = buildList {
+                addAll(found.unlocked)
+                if (found.locked.isNotEmpty()) {
+                    runCatching { service.Unlock(found.locked) }.getOrNull()?.let { addAll(it.unlocked) }
+                }
             }
+            if (items.isEmpty()) return@withService null
+            service.GetSecrets(items, session).values.firstOrNull()?.value
         }
-        if (items.isEmpty()) return@withService null
-        service.GetSecrets(items, session).values.firstOrNull()?.value
+        DesktopPlatform.isWindows -> windowsLookup(attributes)
+        DesktopPlatform.isMac -> macLookup(attributes)
+        else -> null
     }
 
     /** Stores [secret] under [attributes], replacing whatever was there. */
-    fun store(label: String, attributes: Map<String, String>, secret: ByteArray): Boolean =
-        withService { connection, service, session ->
+    fun store(label: String, attributes: Map<String, String>, secret: ByteArray): Boolean = when {
+        DesktopPlatform.isLinux -> withService { connection, service, session ->
             val collection = runCatching { service.ReadAlias("default")?.path }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() && it != "/" }
@@ -73,22 +82,117 @@ internal object DesktopSecretStore {
             )
             true
         } ?: false
+        DesktopPlatform.isWindows -> windowsStore(attributes, secret)
+        DesktopPlatform.isMac -> macStore(attributes, secret)
+        else -> false
+    }
 
     /** Forgets everything stored under [attributes]. */
-    fun remove(attributes: Map<String, String>): Boolean = withService { connection, service, _ ->
-        val found = service.SearchItems(attributes)
-        (found.unlocked + found.locked).forEach { path ->
-            runCatching {
-                connection.getRemoteObject(
-                    SecretServiceApi.BUS_NAME,
-                    path.path,
-                    SecretServiceApi.Item::class.java,
-                ).Delete()
+    fun remove(attributes: Map<String, String>): Boolean = when {
+        DesktopPlatform.isLinux -> withService { connection, service, _ ->
+            val found = service.SearchItems(attributes)
+            (found.unlocked + found.locked).forEach { path ->
+                runCatching {
+                    connection.getRemoteObject(
+                        SecretServiceApi.BUS_NAME,
+                        path.path,
+                        SecretServiceApi.Item::class.java,
+                    ).Delete()
+                }
             }
+            true
+        } ?: false
+        DesktopPlatform.isWindows -> {
+            DesktopPersistence().saveString(windowsKey(attributes), "")
+            true
         }
-        true
-    } ?: false
+        DesktopPlatform.isMac -> macRemove(attributes)
+        else -> false
+    }
 
     /** Whether a store is actually reachable, for the settings screen to say so. */
-    fun isAvailable(): Boolean = withService { _, _, _ -> true } == true
+    fun isAvailable(): Boolean = when {
+        DesktopPlatform.isLinux -> withService { _, _, _ -> true } == true
+        DesktopPlatform.isWindows -> true
+        DesktopPlatform.isMac -> MAC_SECURITY.exists()
+        else -> false
+    }
+
+    // ---- Windows: DPAPI under the current user ---------------------------------
+
+    private fun windowsKey(attributes: Map<String, String>) = "secret_" + digest(attributes)
+
+    private fun windowsLookup(attributes: Map<String, String>): ByteArray? = runCatching {
+        val encoded = DesktopPersistence().string(windowsKey(attributes), "")
+        if (encoded.isBlank()) null
+        else DesktopWindowsCrypto.unprotect(Base64.getDecoder().decode(encoded))
+    }.getOrNull()
+
+    private fun windowsStore(attributes: Map<String, String>, secret: ByteArray): Boolean = runCatching {
+        val sealed = DesktopWindowsCrypto.protect(secret) ?: return false
+        DesktopPersistence().saveString(windowsKey(attributes), Base64.getEncoder().encodeToString(sealed))
+        true
+    }.getOrDefault(false)
+
+    // ---- macOS: the login keychain through the system tool ---------------------
+
+    private fun macAccount(attributes: Map<String, String>) =
+        attributes["account"] ?: attributes["application"] ?: digest(attributes)
+
+    private fun macLookup(attributes: Map<String, String>): ByteArray? = runCatching {
+        val result = macSecurity(
+            "find-generic-password",
+            "-a", macAccount(attributes),
+            "-s", MAC_SERVICE,
+            "-w",
+        ) ?: return null
+        if (result.first != 0) return null
+        Base64.getDecoder().decode(result.second.trim())
+    }.getOrNull()
+
+    private fun macStore(attributes: Map<String, String>, secret: ByteArray): Boolean = runCatching {
+        val encoded = Base64.getEncoder().encodeToString(secret)
+        macSecurity(
+            "add-generic-password",
+            "-a", macAccount(attributes),
+            "-s", MAC_SERVICE,
+            "-U",
+            "-w", encoded,
+        )?.first == 0
+    }.getOrDefault(false)
+
+    private fun macRemove(attributes: Map<String, String>): Boolean = runCatching {
+        macSecurity(
+            "delete-generic-password",
+            "-a", macAccount(attributes),
+            "-s", MAC_SERVICE,
+        )?.first == 0
+    }.getOrDefault(false)
+
+    /** Runs `/usr/bin/security`, returning (exit code, stdout), or null on timeout/start failure. */
+    private fun macSecurity(vararg arguments: String): Pair<Int, String>? = runCatching {
+        if (!MAC_SECURITY.exists()) return null
+        val process = ProcessBuilder(listOf(MAC_SECURITY.absolutePath) + arguments)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        process.outputStream.close()
+        if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            return null
+        }
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        process.exitValue() to output
+    }.getOrNull()
+
+    private fun digest(attributes: Map<String, String>): String = MessageDigest.getInstance("SHA-256")
+        .digest(
+            attributes.entries.sortedBy { it.key }
+                .joinToString("\u0000") { "${it.key}\u0000${it.value}" }
+                .toByteArray(StandardCharsets.UTF_8),
+        )
+        .joinToString("") { "%02x".format(it) }
+        .take(32)
+
+    private val MAC_SERVICE = "BitMusic"
+    private val MAC_SECURITY = java.io.File("/usr/bin/security")
 }
