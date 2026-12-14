@@ -333,6 +333,7 @@ internal object DesktopSpotifyToken {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     @Volatile private var cachedAccessToken: String? = null
+    @Volatile private var migrationAttempted = false
     @Volatile private var accessTokenExpiresAtMs = 0L
     @Volatile private var cachedClientId: String? = null
     @Volatile private var cachedClientToken: String? = null
@@ -341,21 +342,55 @@ internal object DesktopSpotifyToken {
     @Volatile private var session: Pair<String, String>? = null
 
     /** The listener's `sp_dc` cookie. Nothing here works without it. */
-    fun cookie(): String = DesktopPersistence().string(KEY_SPDC).trim()
+    fun cookie(): String {
+        DesktopSecretStore.lookup(credentials)?.toString(Charsets.UTF_8)?.trim()
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        val legacy = DesktopPersistence().string(KEY_SPDC).trim()
+        if (legacy.isNotBlank() && !migrationAttempted) {
+            migrationAttempted = true
+            if (DesktopSecretStore.store(
+                    "BitMusic — Spotify session",
+                    credentials,
+                    legacy.toByteArray(Charsets.UTF_8),
+                )
+            ) {
+                DesktopPersistence().saveString(KEY_SPDC, "")
+            }
+        }
+        return legacy
+    }
 
     fun setCookie(value: String) {
-        DesktopPersistence().saveString(KEY_SPDC, value.trim())
+        migrationAttempted = true
+        val trimmed = value.trim()
+        if (trimmed.isBlank()) {
+            DesktopSecretStore.remove(credentials)
+            DesktopPersistence().saveString(KEY_SPDC, "")
+        } else if (
+            DesktopSecretStore.store(
+                "BitMusic — Spotify session",
+                credentials,
+                trimmed.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            // The keychain holds it now; a preference copy would be the same secret in plaintext.
+            DesktopPersistence().saveString(KEY_SPDC, "")
+        } else {
+            DesktopPersistence().saveString(KEY_SPDC, trimmed)
+        }
         cachedAccessToken = null
         accessTokenExpiresAtMs = 0L
         retryAfterMs = 0L
     }
 
+    private val credentials = mapOf("application" to "bitchord", "account" to "spotify_sp_dc")
+
     @Synchronized
     fun accessToken(): String? {
-        val cookie = cookie().ifBlank { return null }
         val now = System.currentTimeMillis()
         cachedAccessToken?.let { if (now < accessTokenExpiresAtMs - 30_000) return it }
         if (now < retryAfterMs) return null
+        val cookie = cookie().ifBlank { return null }
 
         val secret = TOTP_SECRETS.maxByOrNull { it.key }
         val code = secret?.let { totp(it.value, now / 1000) }

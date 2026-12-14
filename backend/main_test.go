@@ -231,6 +231,86 @@ func TestWebSocketFlow(t *testing.T) {
 	}
 }
 
+func TestInviteOriginRejectsHostHeaderInjection(t *testing.T) {
+	old := config.PublicOrigin
+	config.PublicOrigin = ""
+	t.Cleanup(func() { config.PublicOrigin = old })
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/invite/ABC123", nil)
+	req.Host = `evil"</script><script>alert(1)</script>`
+	if origin := requestOrigin(req); strings.ContainsAny(origin, `"'<>`) {
+		t.Fatalf("requestOrigin reflected an unsafe host: %q", origin)
+	}
+	if origin := requestOrigin(req); origin != "http://localhost" {
+		t.Fatalf("unsafe host should fall back to localhost, got %q", origin)
+	}
+}
+
+func TestReconnectKeepsMemberConnected(t *testing.T) {
+	ts := setupTestServer()
+	defer ts.Close()
+
+	body, _ := json.Marshal(map[string]string{"userId": "u1", "deviceId": "d1", "displayName": "Host"})
+	res, err := http.Post(ts.URL+"/api/parties", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created map[string]interface{}
+	_ = json.NewDecoder(res.Body).Decode(&created)
+	code := created["code"].(string)
+	token := created["token"].(string)
+
+	u, _ := url.Parse(ts.URL)
+	u.Scheme = "ws"
+	u.Path = fmt.Sprintf("/ws/parties/%s", code)
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+token)
+
+	first, _, err := websocket.DefaultDialer.Dial(u.String(), headers)
+	if err != nil {
+		t.Fatalf("first connection failed: %v", err)
+	}
+	defer first.Close()
+	var welcome map[string]interface{}
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := first.ReadJSON(&welcome); err != nil {
+		t.Fatalf("first welcome: %v", err)
+	}
+
+	second, _, err := websocket.DefaultDialer.Dial(u.String(), headers)
+	if err != nil {
+		t.Fatalf("second connection failed: %v", err)
+	}
+	defer second.Close()
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := second.ReadJSON(&welcome); err != nil {
+		t.Fatalf("second welcome: %v", err)
+	}
+
+	// The old handler must observe its replacement and not mark the member offline.
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, _ = first.ReadMessage()
+	time.Sleep(50 * time.Millisecond)
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/parties/"+code, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	partyRes, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer partyRes.Body.Close()
+	var party map[string]interface{}
+	_ = json.NewDecoder(partyRes.Body).Decode(&party)
+	members, _ := party["members"].([]interface{})
+	if len(members) != 1 {
+		t.Fatalf("members = %d, want 1", len(members))
+	}
+	member, _ := members[0].(map[string]interface{})
+	if connected, _ := member["connected"].(bool); !connected {
+		t.Fatal("reconnect marked the live member offline")
+	}
+}
+
 func TestCreateRateLimiter(t *testing.T) {
 	limiter := newIPRateLimiter(time.Minute, 2, 100)
 	if !limiter.Allow("203.0.113.10") || !limiter.Allow("203.0.113.10") {

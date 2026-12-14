@@ -88,19 +88,19 @@ func TrackFromWire(raw map[string]interface{}) *Track {
 
 // PlaybackState tracks playhead, playback mode, anchor timestamps, and queue sequencing.
 type PlaybackState struct {
-	Track         *Track   `json:"track"`
-	Queue         []*Track `json:"-"`
-	QueueIndex    int      `json:"queueIndex"`
-	IsPlaying     bool     `json:"isPlaying"`
-	PositionMs    int64    `json:"positionMs"`
-	AnchorMs      int64    `json:"anchorMs"`
-	Seq           int      `json:"seq"`
-	QueueSeq      int      `json:"queueSeq"`
-	UpdatedBy     *string  `json:"updatedBy"`
-	UpdatedAtMs   int64    `json:"updatedAtMs"`
-	StartedBy     *string  `json:"startedBy"`
-	StartedByName *string  `json:"startedByName"`
-	AutoplayEnabled bool   `json:"autoplayEnabled"`
+	Track           *Track   `json:"track"`
+	Queue           []*Track `json:"-"`
+	QueueIndex      int      `json:"queueIndex"`
+	IsPlaying       bool     `json:"isPlaying"`
+	PositionMs      int64    `json:"positionMs"`
+	AnchorMs        int64    `json:"anchorMs"`
+	Seq             int      `json:"seq"`
+	QueueSeq        int      `json:"queueSeq"`
+	UpdatedBy       *string  `json:"updatedBy"`
+	UpdatedAtMs     int64    `json:"updatedAtMs"`
+	StartedBy       *string  `json:"startedBy"`
+	StartedByName   *string  `json:"startedByName"`
+	AutoplayEnabled bool     `json:"autoplayEnabled"`
 }
 
 func NewPlaybackState() *PlaybackState {
@@ -213,6 +213,7 @@ func (p *PlaybackState) SetTrack(
 	} else if queueIndex != nil {
 		p.QueueIndex = *queueIndex
 	}
+	p.trimHistory()
 
 	p.StartedBy = memberId
 	p.StartedByName = memberName
@@ -254,6 +255,7 @@ func (p *PlaybackState) SetQueue(memberId *string, queue []*Track, queueIndex in
 			p.QueueIndex = -1
 		}
 	}
+	p.trimHistory()
 	p.touchQueue(memberId)
 }
 
@@ -445,6 +447,19 @@ func (p *PlaybackState) Step(memberId *string, delta int, memberName *string) bo
 	return true
 }
 
+// trimHistory bounds the played side of the queue. Upcoming tracks already have their own cap;
+// without this, a long party grows Queue by one entry per track and every queue frame carries all
+// of them. The backing array is copied so the discarded entries can be collected.
+func (p *PlaybackState) trimHistory() {
+	limit := config.MaxHistoryLength
+	if limit <= 0 || p.QueueIndex <= limit || p.QueueIndex >= len(p.Queue) {
+		return
+	}
+	drop := p.QueueIndex - limit
+	p.Queue = append([]*Track(nil), p.Queue[drop:]...)
+	p.QueueIndex -= drop
+}
+
 func (p *PlaybackState) ToWire(serverMs int64) map[string]interface{} {
 	var trackWire interface{}
 	if p.Track != nil {
@@ -490,20 +505,20 @@ func (p *PlaybackState) QueueToWire() map[string]interface{} {
 
 // Member represents a joined device.
 type Member struct {
-	MemberId           string  `json:"memberId"`
-	UserId             string  `json:"userId"`
-	DeviceId           string  `json:"-"`
-	DisplayName        string  `json:"displayName"`
-	AvatarUrl          *string `json:"avatarUrl,omitempty"`
-	Token              string  `json:"-"`
-	IsHost             bool    `json:"isHost"`
-	Connected          bool    `json:"connected"`
-	JoinedAtMs         int64   `json:"joinedAtMs"`
-	LastSeenMs         int64   `json:"lastSeenMs"`
-	ControlBudget      float64 `json:"-"`
-	ControlBudgetAtMs  int64   `json:"-"`
-	FrameBudget        float64 `json:"-"`
-	FrameBudgetAtMs    int64   `json:"-"`
+	MemberId          string  `json:"memberId"`
+	UserId            string  `json:"userId"`
+	DeviceId          string  `json:"-"`
+	DisplayName       string  `json:"displayName"`
+	AvatarUrl         *string `json:"avatarUrl,omitempty"`
+	Token             string  `json:"-"`
+	IsHost            bool    `json:"isHost"`
+	Connected         bool    `json:"connected"`
+	JoinedAtMs        int64   `json:"joinedAtMs"`
+	LastSeenMs        int64   `json:"lastSeenMs"`
+	ControlBudget     float64 `json:"-"`
+	ControlBudgetAtMs int64   `json:"-"`
+	FrameBudget       float64 `json:"-"`
+	FrameBudgetAtMs   int64   `json:"-"`
 }
 
 func (m *Member) ToWire() map[string]interface{} {
@@ -845,7 +860,7 @@ func (s *PartyStore) CreateWithLimits(maxParties, maxMembers int) (*Party, error
 	for i := 0; i < 12; i++ {
 		code := codes.NewCode()
 		if _, exists := s.parties[code]; !exists {
-		p := NewPartyWithMaxMembers(code, maxMembers)
+			p := NewPartyWithMaxMembers(code, maxMembers)
 			s.parties[code] = p
 			return p, nil
 		}
@@ -888,26 +903,42 @@ func (s *PartyStore) All() []*Party {
 }
 
 func (s *PartyStore) Sweep(now int64) []*Party {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	parties := make([]*Party, 0, len(s.parties))
+	for _, p := range s.parties {
+		parties = append(parties, p)
+	}
+	s.mu.RUnlock()
 
 	var changed []*Party
-	for code, party := range s.parties {
+	expired := make(map[string]*Party)
+	for _, party := range parties {
 		party.Lock()
 		gone := party.ExpiredMembers(now)
 		for _, m := range gone {
 			party.Remove(m.MemberId)
 		}
-		expired := party.IsExpired(now)
+		isExpired := party.IsExpired(now)
 		party.Unlock()
 
-		if expired {
-			delete(s.parties, code)
+		if isExpired {
+			expired[party.Code] = party
 			continue
 		}
 		if len(gone) > 0 {
 			changed = append(changed, party)
 		}
+	}
+	if len(expired) > 0 {
+		// Re-check the pointer under the store lock: a code may have been reused by a new party
+		// between the sweep's snapshot and this removal.
+		s.mu.Lock()
+		for code, party := range expired {
+			if s.parties[code] == party {
+				delete(s.parties, code)
+			}
+		}
+		s.mu.Unlock()
 	}
 	return changed
 }

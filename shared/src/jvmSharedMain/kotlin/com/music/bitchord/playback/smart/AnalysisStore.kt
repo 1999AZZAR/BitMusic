@@ -53,6 +53,12 @@ class AnalysisStore(
      * stays where it was.
      */
     private val directoryOf: () -> java.io.File,
+    /**
+     * Overrides the on-disk schema for one caller. The desktop uses a higher
+     * version than the shared default so a fix to its decode rate invalidates
+     * only desktop entries, not analyses measured correctly on another platform.
+     */
+    private val schemaVersion: Int = SCHEMA_VERSION,
 ) {
 
     /**
@@ -89,7 +95,7 @@ class AnalysisStore(
             // An entry from an older build may hold numbers computed a different
             // way, and a wrong beat grid is worse than none — so it is dropped
             // and re-earned rather than migrated.
-            require(stored.version == SCHEMA_VERSION) { "schema ${stored.version}" }
+            require(stored.version == schemaVersion) { "schema ${stored.version}" }
             stored.toAnalysis(trackId)
         }
             .onFailure {
@@ -117,7 +123,12 @@ class AnalysisStore(
             // rather than a truncated one.
             val temporary = File(directory, file.name + ".tmp")
             try {
-                temporary.writeText(json.encodeToString(Stored.serializer(), Stored.of(analysis)))
+                temporary.writeText(
+                    json.encodeToString(
+                        Stored.serializer(),
+                        Stored.of(analysis).copy(version = schemaVersion),
+                    ),
+                )
                 moveInto(temporary, file)
             } finally {
                 // A no-op once the move has taken it.

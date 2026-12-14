@@ -74,6 +74,29 @@ class DesktopAudioDecoderTest {
     }
 
     @Test
+    fun `fixed-rate analysis output is resampled to the requested rate`() {
+        val file = tone(seconds = 1.0, rate = 48_000, hz = 440.0)
+        val decoder = DesktopAudioDecoder()
+
+        decoder.open(
+            file.absolutePath,
+            requested = DesktopPcmFormat(11_025, channels = 1, bytesPerSample = 4, isFloat = true),
+            preserveSourceRate = false,
+        ).getOrThrow()
+        try {
+            assertEquals(11_025, decoder.outputFormat.sampleRate)
+            var samples = 0
+            while (true) {
+                decoder.readSamples() ?: break
+                samples += decoder.sampleCount
+            }
+            assertTrue(abs(samples - 11_025) < 1_024, "decoded $samples samples, wanted about 11025")
+        } finally {
+            decoder.close()
+        }
+    }
+
+    @Test
     fun `seeking lands where it was asked to`() {
         val file = tone(seconds = 4.0, rate = 44_100, hz = 440.0)
         val decoder = DesktopAudioDecoder()
