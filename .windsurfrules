@@ -1,7 +1,0 @@
-# Windsurf Rules for BitMusic
-
-Refer to AGENTS.md and .cursor/rules/rules.mdc for complete standards.
-
-- Target: Desktop only (Linux, Windows, macOS). No Android or mobile devices.
-- Branching: master (prod 1.1.0) <- staging (active dev 1.1.0-beta-0) <- feature/<name>.
-- Testing: Validate all changes with `./gradlew :desktopApp:test`.
