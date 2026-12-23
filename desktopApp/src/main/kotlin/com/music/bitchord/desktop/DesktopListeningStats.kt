@@ -1,6 +1,9 @@
 package com.music.bitchord.desktop
 
 import com.music.bitchord.data.model.Song
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.LocalDate
@@ -8,6 +11,8 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.prefs.Preferences
 
 /** One track's listening inside a month. */
@@ -81,6 +86,25 @@ object DesktopListeningStats {
     private val preferences: Preferences = Preferences.userRoot().node("com.music.bitchord.desktop.stats")
     private val lock = Any()
 
+    private const val PERSIST_INTERVAL_SECONDS = 60L
+
+    /** The store decoded once; [record] changes this and [persist] writes it out. */
+    private var cache: MutableMap<String, Bucket>? = null
+    private var dirty = false
+    private var persistScheduled = false
+    private val writer = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "BitMusic-stats-writer").apply { isDaemon = true }
+    }
+
+    private val _revision = MutableStateFlow(0L)
+
+    /** Moves whenever [summary] would answer differently. */
+    val revision: StateFlow<Long> = _revision
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread(::persist))
+    }
+
     /** A month's listening. */
     internal data class Bucket(
         val month: String,
@@ -93,7 +117,7 @@ object DesktopListeningStats {
         if (song.videoId.isBlank() || (playedMs <= 0L && !countsAsPlay)) return
         val at = Instant.now().atZone(ZoneId.systemDefault())
         synchronized(lock) {
-            val buckets = read().associateByTo(LinkedHashMap(), Bucket::month)
+            val buckets = buckets()
             val key = YearMonth.from(at).toString()
             val bucket = buckets.getOrPut(key) { Bucket(key) }
             val previous = bucket.tracks[song.videoId]
@@ -106,17 +130,48 @@ object DesktopListeningStats {
             bucket.hours[at.hour] += added
             val day = at.toLocalDate().toString()
             bucket.days[day] = (bucket.days[day] ?: 0L) + added
+            dirty = true
+            if (!persistScheduled) {
+                persistScheduled = true
+                writer.schedule(
+                    Runnable {
+                        synchronized(lock) { persistScheduled = false }
+                        persist()
+                    },
+                    PERSIST_INTERVAL_SECONDS,
+                    TimeUnit.SECONDS,
+                )
+            }
+        }
+        _revision.update { it + 1 }
+    }
+
+    /** Writes what [record] has gathered since the last write, on the calling thread. */
+    fun persist() {
+        synchronized(lock) {
+            val buckets = cache ?: return
+            if (!dirty) return
             write(buckets.values.toList())
+            dirty = false
         }
     }
 
+    fun persistAsync() {
+        writer.execute(::persist)
+    }
+
     fun summary(period: DesktopReplayPeriod = DesktopReplayPeriod.ALL_TIME): DesktopReplaySummary =
-        synchronized(lock) { summarise(read(), period, LocalDate.now()) }
+        synchronized(lock) { summarise(buckets().values.toList(), period, LocalDate.now()) }
 
     /** Everything recorded, thrown away. */
-    fun clear() = synchronized(lock) {
-        DesktopPreferenceChunks.write(preferences, KEY_BUCKETS, "")
-        DesktopPreferenceChunks.write(preferences, KEY_ENTRIES, "")
+    fun clear() {
+        synchronized(lock) {
+            cache = LinkedHashMap()
+            dirty = false
+            DesktopPreferenceChunks.write(preferences, KEY_BUCKETS, "")
+            DesktopPreferenceChunks.write(preferences, KEY_ENTRIES, "")
+        }
+        _revision.update { it + 1 }
     }
 
     /**
@@ -207,6 +262,9 @@ object DesktopListeningStats {
     ) ?: current
 
     // ── Storage ──────────────────────────────────────────────────────────
+
+    private fun buckets(): MutableMap<String, Bucket> =
+        cache ?: read().associateByTo(LinkedHashMap(), Bucket::month).also { cache = it }
 
     private fun read(): List<Bucket> {
         val stored = DesktopPreferenceChunks.read(preferences, KEY_BUCKETS).orEmpty()

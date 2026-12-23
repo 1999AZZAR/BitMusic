@@ -91,9 +91,9 @@ internal fun DesktopFloatingPlayer(
     isPlaying: Boolean,
     isLoading: Boolean,
     previousEnabled: Boolean,
-    positionMs: Long,
+    /** Read only by the seek row, so a playhead tick recomposes nothing else. */
+    positionMs: () -> Long,
     durationMs: Long,
-    progress: Float,
     onSeek: (Long) -> Unit,
     volume: Float,
     shuffle: Boolean,
@@ -125,7 +125,6 @@ internal fun DesktopFloatingPlayer(
 ) {
 
     val playingTint by rememberUpdatedState(desktopPlayingTint())
-    val safeProgress = progress.coerceIn(0f, 1f)
     val visible by DesktopWindowVisibility.renderingActive.collectAsState()
     val reduceAnimation by DesktopPlayerSettings.reduceAnimation.collectAsState()
     val marqueeEnabled = active && visible && !reduceAnimation
@@ -332,11 +331,7 @@ internal fun DesktopFloatingPlayer(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = formatPlayerTimestamp(positionMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = DesktopSecondary,
-                )
+                PlayerPositionLabel(positionMs)
                 Box(
                     modifier =
                         Modifier.weight(1f).height(12.dp).pointerInput(durationMs) {
@@ -366,7 +361,9 @@ internal fun DesktopFloatingPlayer(
                             size = size,
                             cornerRadius = trackRadius,
                         )
-                        val activeWidth = size.width * safeProgress
+                        val progress =
+                            if (durationMs > 0L) (positionMs().toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+                        val activeWidth = size.width * progress
                         if (activeWidth > 0f) {
                             drawRoundRect(
                                 color = playingTint,
@@ -486,6 +483,16 @@ internal fun DesktopFloatingPlayer(
             }
         }
     }
+}
+
+@Composable
+private fun PlayerPositionLabel(positionMs: () -> Long) {
+    val second by remember(positionMs) { derivedStateOf { positionMs() / 1_000L } }
+    Text(
+        text = formatPlayerTimestamp(second * 1_000L),
+        style = MaterialTheme.typography.labelSmall,
+        color = DesktopSecondary,
+    )
 }
 
 private fun formatPlayerTimestamp(ms: Long): String {

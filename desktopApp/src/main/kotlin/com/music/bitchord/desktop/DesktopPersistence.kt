@@ -8,6 +8,10 @@ import kotlinx.serialization.json.Json
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.prefs.Preferences
 
 /** Small OS-backed store for desktop state; no Android Context is required. */
@@ -67,11 +71,14 @@ class DesktopPersistence {
 
     fun history(): List<Song> = readSongs(KEY_HISTORY)
 
-    fun saveHistory(songs: List<Song>) = writeSongs(KEY_HISTORY, songs.take(MAX_HISTORY))
+    /** Debounced onto [DesktopStateWriter], like the queue: these change on every track. */
+    fun saveHistory(songs: List<Song>) = writeSongsLater(KEY_HISTORY, songs.take(MAX_HISTORY))
 
     fun queue(): List<Song> = readSongs(KEY_QUEUE)
 
-    fun saveQueue(songs: List<Song>) = writeSongs(KEY_QUEUE, songs.take(MAX_QUEUE))
+    fun saveQueue(songs: List<Song>) = writeSongsLater(KEY_QUEUE, songs.take(MAX_QUEUE))
+
+    fun saveQueueIndex(index: Int) = DesktopStateWriter.save(KEY_QUEUE_INDEX) { index.toString() }
 
     /** Tracks pinned to YouTube's own upload — see [DesktopOriginalVersion]. */
     internal fun originalVersionIds(): Set<String> = readLines(KEY_ORIGINAL_VERSIONS).toSet()
@@ -214,8 +221,11 @@ class DesktopPersistence {
         runCatching { preferences.flush() }
     }
 
-    fun string(key: String, default: String = ""): String =
-        DesktopPreferenceChunks.read(preferences, key) ?: default
+    fun string(key: String, default: String = ""): String = stored(key) ?: default
+
+    /** A save still waiting on the writer is newer than what the store holds. */
+    private fun stored(key: String): String? =
+        DesktopStateWriter.pending(key) ?: DesktopPreferenceChunks.read(preferences, key)
 
     fun saveString(key: String, value: String) =
         DesktopPreferenceChunks.write(preferences, key, value)
@@ -243,8 +253,13 @@ class DesktopPersistence {
     private fun writeSongs(key: String, songs: List<Song>) =
         writeLines(key, songs.map(::encodeSong))
 
+    private fun writeSongsLater(key: String, songs: List<Song>) {
+        val snapshot = songs.toList()
+        DesktopStateWriter.save(key) { snapshot.joinToString("\n", transform = ::encodeSong) }
+    }
+
     private fun readLines(key: String): List<String> =
-        DesktopPreferenceChunks.read(preferences, key).orEmpty()
+        stored(key).orEmpty()
             .split('\n')
             .filter(String::isNotBlank)
 
@@ -318,6 +333,7 @@ class DesktopPersistence {
         const val KEY_DISLIKED_IDS = "disliked_ids"
         const val KEY_HISTORY = "history"
         const val KEY_QUEUE = "queue"
+        const val KEY_QUEUE_INDEX = "queue_index"
         const val KEY_DOWNLOADS = "downloads"
         const val KEY_PLAYLISTS = "playlists"
         const val KEY_MODULE_INDEX_URL = "module_index_url"
@@ -331,6 +347,49 @@ class DesktopPersistence {
         const val DELIMITER = "|"
         const val PLAYLIST_DELIMITER = "#"
         const val SONG_DELIMITER = ";"
+    }
+}
+
+/** The single IO writer behind the frequent queue and history saves. */
+internal object DesktopStateWriter {
+    private const val DEBOUNCE_MS = 500L
+    private val preferences = Preferences.userRoot().node("com.music.bitchord.desktop")
+    private val pending = ConcurrentHashMap<String, () -> String>()
+    private val scheduled = AtomicBoolean()
+    private val writeLock = Any()
+    private val executor = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "BitMusic-state-writer").apply { isDaemon = true }
+    }
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread(::flush))
+    }
+
+    fun save(key: String, value: () -> String) {
+        pending[key] = value
+        if (scheduled.compareAndSet(false, true)) {
+            executor.schedule(
+                Runnable {
+                    scheduled.set(false)
+                    flush()
+                },
+                DEBOUNCE_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    fun pending(key: String): String? = pending[key]?.invoke()
+
+    /** Writes everything still waiting, on the calling thread. */
+    fun flush(): Unit = synchronized(writeLock) {
+        pending.toMap().forEach { (key, value) ->
+            runCatching {
+                DesktopPreferenceChunks.write(preferences, key, value())
+                // Kept if a newer value arrived while this one was being written.
+                pending.remove(key, value)
+            }.onFailure { DesktopTrackLog.log("could not save $key: ${it.message}") }
+        }
     }
 }
 
