@@ -196,3 +196,58 @@ internal object DesktopSecretStore {
     private val MAC_SERVICE = "BitMusic"
     private val MAC_SECURITY = java.io.File("/usr/bin/security")
 }
+
+/**
+ * A credential that used to live in plaintext preferences, now held by [DesktopSecretStore].
+ *
+ * Preferences remain the fallback where there is no keyring, and the plaintext copy is only
+ * dropped once the keyring has handed the same value back. A plaintext value is therefore always
+ * the newest one. The "in keyring" marker keeps a keyring entry that could not be deleted from
+ * signing the listener back in.
+ */
+internal class DesktopSecretPreference(
+    private val key: String,
+    private val readPlain: (String) -> String,
+    private val writePlain: (String, String) -> Unit,
+    private val isInKeyring: (String) -> Boolean,
+    private val setInKeyring: (String, Boolean) -> Unit,
+    private val lookup: (Map<String, String>) -> ByteArray? = DesktopSecretStore::lookup,
+    private val store: (String, Map<String, String>, ByteArray) -> Boolean = DesktopSecretStore::store,
+    private val remove: (Map<String, String>) -> Boolean = DesktopSecretStore::remove,
+) {
+    constructor(key: String, persistence: DesktopPersistence) : this(
+        key = key,
+        readPlain = { persistence.string(it, "") },
+        writePlain = persistence::saveString,
+        isInKeyring = { persistence.boolean(it, false) },
+        setInKeyring = persistence::saveBoolean,
+    )
+
+    // "account" must be unique per credential: it alone names the item on macOS.
+    private val attributes = mapOf("application" to "bitchord", "account" to "preference:$key")
+    private val marker = "${key}_in_keyring"
+
+    fun load(): String {
+        val plain = readPlain(key)
+        if (plain.isNotBlank()) {
+            save(plain)
+            return plain
+        }
+        if (!isInKeyring(marker)) return ""
+        return lookup(attributes)?.toString(Charsets.UTF_8).orEmpty()
+    }
+
+    /** Stores [value], or forgets the credential when it is blank. */
+    fun save(value: String) {
+        if (value.isBlank()) {
+            writePlain(key, "")
+            setInKeyring(marker, false)
+            remove(attributes)
+            return
+        }
+        val secret = value.toByteArray(Charsets.UTF_8)
+        val held = store("BitMusic — $key", attributes, secret) && lookup(attributes)?.contentEquals(secret) == true
+        setInKeyring(marker, held)
+        writePlain(key, if (held) "" else value)
+    }
+}
