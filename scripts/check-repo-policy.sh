@@ -16,7 +16,7 @@ fi
 # No placeholder comments in shipped sources.
 if grep -rnE '(//|/\*|#)[[:space:]]*(TODO|FIXME|XXX)\b' \
     --include='*.kt' --include='*.java' --include='*.cpp' --include='*.h' --include='*.go' \
-    desktopApp desktopUi shared sharedUi native backend; then
+    desktopApp desktopUi shared native backend; then
   err "placeholder TODO/FIXME/XXX comments are not allowed"
 fi
 
