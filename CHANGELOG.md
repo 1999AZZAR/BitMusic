@@ -11,7 +11,7 @@ All notable changes to BitMusic are documented here.
 
 ### Fixed
 
-- **Built-in party server:** now built from `backend/` at packaging time. The committed binary predated the 1.4.5 server fixes, and an extracted copy was never replaced.
+- **Built-in party server:** now built from `backend/` at packaging time. The committed binary predated the 1.4.5 server fixes, and an extracted copy was never replaced. It now listens on this machine only; set `JAM_BIND_ADDR=0.0.0.0` to host for the local network.
 - **Downloads:** cancelling one transfer no longer stalls the queue; fixed two queue races, partial-file collisions, resume failures and truncated canvas clips.
 - **Playback:** skipping while a track opens no longer leaks a decoder; a stalled stream no longer blocks Next or seek; seeking back cancels a crossfade.
 - **Privacy:** cookie database copies are private, logged URLs are stripped of signatures, and account tokens use the system keyring when available.

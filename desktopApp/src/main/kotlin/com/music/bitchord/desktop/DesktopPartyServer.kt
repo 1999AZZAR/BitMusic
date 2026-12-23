@@ -27,6 +27,8 @@ internal object DesktopPartyServer {
                 ?: return
             installExecutable(bundled, bin)
             val pb = ProcessBuilder(bin.toAbsolutePath().toString())
+            // Only this machine unless the user opts into LAN hosting.
+            pb.environment().putIfAbsent("JAM_BIND_ADDR", "127.0.0.1")
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
             pb.redirectError(ProcessBuilder.Redirect.DISCARD)
             process = pb.start()
