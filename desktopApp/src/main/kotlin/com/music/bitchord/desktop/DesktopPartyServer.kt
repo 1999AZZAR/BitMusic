@@ -22,18 +22,33 @@ internal object DesktopPartyServer {
             val dir = DesktopMediaCache.directory.resolve("party-server")
             Files.createDirectories(dir)
             val bin = dir.resolve("listen-together")
-            if (!Files.isRegularFile(bin)) {
-                val stream = DesktopPartyServer::class.java.getResourceAsStream("/backend/listen-together")
-                    ?: return
-                stream.use { input -> Files.copy(input, bin, StandardCopyOption.REPLACE_EXISTING) }
-                bin.toFile().setExecutable(true)
-            }
+            val bundled = DesktopPartyServer::class.java.getResourceAsStream("/backend/listen-together")
+                ?.use { it.readBytes() }
+                ?: return
+            installExecutable(bundled, bin)
             val pb = ProcessBuilder(bin.toAbsolutePath().toString())
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
             pb.redirectError(ProcessBuilder.Redirect.DISCARD)
             process = pb.start()
             Runtime.getRuntime().addShutdownHook(Thread { stop() })
         }.onFailure { DesktopTrackLog.log("party server: failed to start: ${it.message}") }
+    }
+
+    /** Replaces [target] only when its content differs, so an app update ships its own server. */
+    internal fun installExecutable(content: ByteArray, target: Path) {
+        if (Files.isRegularFile(target) && Files.readAllBytes(target).contentEquals(content)) {
+            target.toFile().setExecutable(true)
+            return
+        }
+        // Renamed into place: a server still running from the old file cannot block the write.
+        val staged = Files.createTempFile(target.parent, "listen-together", ".tmp")
+        try {
+            Files.write(staged, content)
+            check(staged.toFile().setExecutable(true)) { "cannot mark the party server executable" }
+            Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(staged)
+        }
     }
 
     @Synchronized
