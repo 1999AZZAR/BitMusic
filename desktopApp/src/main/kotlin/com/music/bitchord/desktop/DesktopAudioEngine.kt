@@ -16,6 +16,7 @@ import com.music.bitchord.playback.smart.TransitionTrackInfo
 import com.music.bitchord.playback.smart.echoTailSeconds
 import com.music.bitchord.playback.smart.planTransition
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
@@ -70,10 +71,18 @@ class DesktopPlaybackEngine(
     private val commands = ConcurrentLinkedQueue<Command>()
     private val workAvailable = Semaphore(0)
 
+    /** Every decoder whose thread may still be running, for waking and for [shutdown]. */
+    private val decoders: MutableSet<DesktopDecodeAhead> = ConcurrentHashMap.newKeySet()
+
     private fun submit(command: Command) {
         commands.add(command)
         workAvailable.release()
+        // The audio thread may be waiting on a stalled stream rather than on [workAvailable].
+        if (command.abandonsRead) decoders.forEach { it.wake() }
     }
+
+    private val Command.abandonsRead: Boolean
+        get() = this is Command.Flush || this is Command.SeekTo
     private val running = AtomicBoolean(true)
 
     // The output sheet changes the persisted mixer directly. Observe that single source of truth
@@ -296,61 +305,72 @@ class DesktopPlaybackEngine(
     }
 
     /** Opens a decoder on [stream], off the audio thread. */
-    private suspend fun openTrack(song: Song, stream: DesktopStream, startAtMs: Long): Result<Track> =
-        withContext(Dispatchers.IO) {
-            // Universal audio cache: prefer an already-cached copy for non-YouTube streams, so
-            // replay is instant and works offline. Falls through to the network stream otherwise.
-            // A manifest is an index, not the audio: its relative segments would resolve against
-            // the cache directory, so only whole-file streams are cached.
-            val cacheable = DesktopAudioCache.isCacheable(stream.url) && !DesktopManifestDownload.isManifest(stream)
-            val cachedPath = if (cacheable) {
-                DesktopAudioCache.existing(stream.url)?.toAbsolutePath()?.toString()
-            } else null
-            val urlToOpen = cachedPath ?: stream.url
-            var decoder = DesktopAudioDecoder()
-            var opened = decoder.open(
-                url = urlToOpen,
-                headers = if (cachedPath != null) emptyMap() else stream.headers,
-                // Float throughout: the processors work in it and the sink converts once, at the
-                // end.
-                requested = DesktopPcmFormat(44_100, 2, bytesPerSample = 4, isFloat = true),
-                windowed = if (cachedPath != null) false else stream.windowedReads,
-                transport = if (cachedPath != null) null else stream.transport,
-            )
-            if (opened.isFailure && cachedPath != null) {
-                // A half-written or stale cache entry must not turn a playable stream into a
-                // failure: drop it and reopen the original source.
-                decoder.close()
-                DesktopAudioCache.discard(stream.url)
-                decoder = DesktopAudioDecoder()
-                opened = decoder.open(
-                    url = stream.url,
-                    headers = stream.headers,
+    private suspend fun openTrack(song: Song, stream: DesktopStream, startAtMs: Long): Result<Track> {
+        var built: Track? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                // Universal audio cache: prefer an already-cached copy for non-YouTube streams, so
+                // replay is instant and works offline. Falls through to the network stream otherwise.
+                // A manifest is an index, not the audio: its relative segments would resolve against
+                // the cache directory, so only whole-file streams are cached.
+                val cacheable = DesktopAudioCache.isCacheable(stream.url) && !DesktopManifestDownload.isManifest(stream)
+                val cachedPath = if (cacheable) {
+                    DesktopAudioCache.existing(stream.url)?.toAbsolutePath()?.toString()
+                } else null
+                val urlToOpen = cachedPath ?: stream.url
+                var decoder = DesktopAudioDecoder()
+                var opened = decoder.open(
+                    url = urlToOpen,
+                    headers = if (cachedPath != null) emptyMap() else stream.headers,
+                    // Float throughout: the processors work in it and the sink converts once, at the
+                    // end.
                     requested = DesktopPcmFormat(44_100, 2, bytesPerSample = 4, isFloat = true),
-                    windowed = stream.windowedReads,
-                    transport = stream.transport,
+                    windowed = if (cachedPath != null) false else stream.windowedReads,
+                    transport = if (cachedPath != null) null else stream.transport,
                 )
-            }
-            opened.map {
-                if (startAtMs > 0) decoder.seek(startAtMs * 1_000)
-                // Cache the stream in the background for next time, without blocking playback.
-                if (cachedPath == null && cacheable) {
-                    scope.launch(Dispatchers.IO) {
-                        DesktopAudioCache.fileFor(stream.url, stream.headers)
-                    }
+                if (opened.isFailure && cachedPath != null) {
+                    // A half-written or stale cache entry must not turn a playable stream into a
+                    // failure: drop it and reopen the original source.
+                    decoder.close()
+                    DesktopAudioCache.discard(stream.url)
+                    decoder = DesktopAudioDecoder()
+                    opened = decoder.open(
+                        url = stream.url,
+                        headers = stream.headers,
+                        requested = DesktopPcmFormat(44_100, 2, bytesPerSample = 4, isFloat = true),
+                        windowed = stream.windowedReads,
+                        transport = stream.transport,
+                    )
                 }
-                // From here the decoder belongs to its own read-ahead thread: the audio thread only
-                // ever takes what has already been decoded, so a slow network read is not a gap.
-                val ahead = DesktopDecodeAhead(
-                    source = decoder,
-                    outputFormat = decoder.outputFormat,
-                    durationUs = decoder.durationUs,
-                    measuredFormat = decoder.measuredFormat,
-                    name = "BitMusic-Decode ${song.title.take(24)}",
-                )
-                Track(song, ahead, stream, startAtMs * 1_000)
-            }.onFailure { decoder.close() }
+                opened.map {
+                    if (startAtMs > 0) decoder.seek(startAtMs * 1_000)
+                    // Cache the stream in the background for next time, without blocking playback.
+                    if (cachedPath == null && cacheable) {
+                        scope.launch(Dispatchers.IO) {
+                            DesktopAudioCache.fileFor(stream.url, stream.headers)
+                        }
+                    }
+                    // From here the decoder belongs to its own read-ahead thread: the audio thread only
+                    // ever takes what has already been decoded, so a slow network read is not a gap.
+                    val ahead = DesktopDecodeAhead(
+                        source = decoder,
+                        outputFormat = decoder.outputFormat,
+                        durationUs = decoder.durationUs,
+                        measuredFormat = decoder.measuredFormat,
+                        name = "BitMusic-Decode ${song.title.take(24)}",
+                        abandonWait = { commands.any { it.abandonsRead } },
+                    )
+                    decoders.removeIf { !it.isAlive }
+                    decoders.add(ahead)
+                    Track(song, ahead, stream, startAtMs * 1_000).also { built = it }
+                }.onFailure { decoder.close() }
+            }
+        } catch (cancelled: CancellationException) {
+            // Cancelled while [open] blocked: withContext drops the finished track on the floor.
+            built?.decoder?.close()
+            throw cancelled
         }
+    }
 
     /**
      * A source that cannot actually be decoded is struck off and the track asked for again, once.
@@ -556,7 +576,8 @@ class DesktopPlaybackEngine(
      * queues it.
      */
     fun beginSkipMix(nextVideoId: String, fadeSeconds: Int): Boolean {
-        if (blendActive || nextDeckOpenId != nextVideoId) return false
+        // A stalled outgoing stream has nothing to blend; the caller's cut gets past it.
+        if (blendActive || nextDeckOpenId != nextVideoId || current?.decoder?.isStarved == true) return false
         submit(Command.MixNow(fadeSeconds.coerceIn(2, MAX_CROSSFADE_SECONDS * 2)))
         return true
     }
@@ -726,8 +747,14 @@ class DesktopPlaybackEngine(
      * mid-song ended in a native crash rather than a clean exit.
      */
     fun shutdown(timeoutMs: Long = 2_000) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000
         release()
-        runCatching { thread.join(timeoutMs) }
+        runCatching {
+            thread.join(timeoutMs)
+            // Also covers decks still queued in commands, which the audio thread never took.
+            decoders.forEach { it.close() }
+            decoders.forEach { it.join((deadline - System.nanoTime()) / 1_000_000) }
+        }
     }
 
     private fun clearUpcoming() {
@@ -1133,6 +1160,10 @@ class DesktopPlaybackEngine(
                 currentReadCount = 0
                 return null
             }
+            if (source === DesktopDecodeAhead.ABANDONED) {
+                currentReadCount = 0
+                return source
+            }
             tempo.speed = track.tempoRate.toFloat()
             tempo.push(source, sourceReadCount)
         }
@@ -1161,6 +1192,7 @@ class DesktopPlaybackEngine(
         ).also { track.tempo = it }
         while (tempo.available < wanted) {
             val source = readSource(track) ?: break
+            if (source === DesktopDecodeAhead.ABANDONED) break
             tempo.speed = track.tempoRate.toFloat()
             tempo.push(source, sourceReadCount)
         }
@@ -1187,6 +1219,10 @@ class DesktopPlaybackEngine(
      */
     private fun readSource(track: Track): FloatArray? {
         val block = track.decoder.readSamples() ?: return null
+        if (block === DesktopDecodeAhead.ABANDONED) {
+            sourceReadCount = 0
+            return block
+        }
         val count = track.decoder.sampleCount
         val from = track.decoder.outputFormat.sampleRate
         val to = sink.format.sampleRate
@@ -1255,17 +1291,7 @@ class DesktopPlaybackEngine(
     private fun promoteUpcoming() {
         val incoming = upcoming ?: return
         val plan = activePlan
-        activePlan = null
-        transitionEcho = null
-        transitionBeatRepeat = null
-        transitionReverb = null
-        transitionTexture = null
-        beatRepeatActive = false
-        beatRepeatLatched = false
-        reverbActive = false
-        textureActive = false
-        outgoingFilter.open()
-        incomingFilter.open()
+        resetTransitionEffects()
         current?.decoder?.close()
         current = incoming
         beginLoudness(incoming)
@@ -1499,17 +1525,7 @@ class DesktopPlaybackEngine(
         }
         sink.flush()
         framesWritten = sink.framesPlayed()
-        activePlan = null
-        transitionEcho = null
-        transitionBeatRepeat = null
-        transitionReverb = null
-        transitionTexture = null
-        beatRepeatActive = false
-        beatRepeatLatched = false
-        reverbActive = false
-        textureActive = false
-        outgoingFilter.open()
-        incomingFilter.open()
+        resetTransitionEffects()
         startTrack(track, playWhenReady)
     }
 
@@ -1707,6 +1723,7 @@ class DesktopPlaybackEngine(
         // the blend is finished on the spot and the seek lands on that one.
         if (displaySwitched && upcoming != null) promoteUpcoming()
         val track = current ?: return
+        if (fadeRemaining > 0 && millis < _state.value.positionMs) cancelBlend()
         val landed = track.decoder.seek(millis * 1_000)
         // TEMP seek diagnostics.
         DesktopTrackLog.log("seek performed: ${millis}ms on '${track.song.title}' ${if (landed) "ok" else "FAILED"}")
@@ -1735,6 +1752,39 @@ class DesktopPlaybackEngine(
                 awaitingAudio = true,
             )
         }
+    }
+
+    /**
+     * Calls off a blend still short of its midpoint: the incoming deck is rewound and kept, so the
+     * planner can start the transition again when the playhead gets back there.
+     */
+    private fun cancelBlend() {
+        upcoming?.let {
+            it.decoder.seek(0)
+            it.startUs = 0
+            it.dropTempo()
+        }
+        fadeRemaining = 0
+        blendActive = false
+        incomingSourceFrames = 0.0
+        resetTransitionEffects()
+        equalizerIncoming.reset()
+        endBlend()
+        _state.update { it.copy(mixing = false) }
+    }
+
+    private fun resetTransitionEffects() {
+        activePlan = null
+        transitionEcho = null
+        transitionBeatRepeat = null
+        transitionReverb = null
+        transitionTexture = null
+        beatRepeatActive = false
+        beatRepeatLatched = false
+        reverbActive = false
+        textureActive = false
+        outgoingFilter.open()
+        incomingFilter.open()
     }
 
     /** The track a second look is running for, started as it began playing. */

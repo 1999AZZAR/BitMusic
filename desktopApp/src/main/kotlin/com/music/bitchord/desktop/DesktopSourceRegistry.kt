@@ -9,6 +9,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -412,7 +413,7 @@ internal object DesktopSourceRegistry {
             onSuccess = { it ?: error("${youtube.descriptor.name} did not return an audio stream") },
             onFailure = { throw it },
         )
-    }
+    }.onFailure { currentCoroutineContext().ensureActive() } // A cancelled caller has not failed.
 
     /**
      * Resolves a track for immediate playback, racing the sources ranked above YouTube against
@@ -494,7 +495,7 @@ internal object DesktopSourceRegistry {
             DesktopTrackLog.log("'${song.title}' started on YouTube while the other sources keep looking")
         }
         DesktopLiveResolution(youtubeStream, pending)
-    }
+    }.onFailure { currentCoroutineContext().ensureActive() }
 
     /**
      * A patient second look for a copy that beats the one now playing, or null when nothing could.
