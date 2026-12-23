@@ -65,6 +65,12 @@ else
     esac
 fi
 
+temurin="${XDG_DATA_HOME:-$HOME/.local/share}/jdks/temurin-21"
+if [ -x "$temurin/bin/jpackage" ]; then
+    export JAVA_HOME="$temurin"
+    export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
 echo "Building BitMusic $next for branch '$branch' (currently installed: ${installed:-nothing})"
 
 ./gradlew :desktopApp:packageDeb -Pbitchord.version="$next"
