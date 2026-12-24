@@ -12,6 +12,22 @@ root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 
 dpkg-deb -R "$in" "$root"
+
+# A distro or Nix JDK yields a launcher that aborts inside its own teardown (JDK-8312488)
+# or binaries bound to /nix/store paths that garbage collection removes.
+command -v readelf >/dev/null || { echo "error: readelf (binutils) is required" >&2; exit 1; }
+if readelf -d "$root/opt/bitmusic/lib/libapplauncher.so" | grep -q 'NEEDED.*libstdc++'; then
+    echo "error: launcher links libstdc++ dynamically; package with a Temurin JDK" >&2
+    exit 1
+fi
+leaked=$(find "$root/opt/bitmusic" -type f -exec sh -c '
+    for file; do
+        readelf -ld "$file" 2>/dev/null | grep -Eq "(interpreter|RPATH|RUNPATH).*/nix/store" && echo "$file"
+    done' sh {} +) || true
+if [ -n "$leaked" ]; then
+    printf 'error: packaged binaries reference /nix/store:\n%s\n' "$leaked" >&2
+    exit 1
+fi
 sed -i "s/^Version: .*/Version: $version/" "$root/DEBIAN/control"
 # [Application] holds jvm-args in jpackage's cfg grammar. The build already bakes a
 # -Dbitchord.version option in (from jvmArgs), and appending a second one left two

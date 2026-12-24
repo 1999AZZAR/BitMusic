@@ -71,6 +71,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Write local.properties
@@ -101,6 +106,7 @@ jobs:
           jar=$(ls desktopApp/build/compose/binaries/main/app/BitMusic/lib/app/desktopApp*.jar 2>/dev/null || ls desktopApp/build/compose/binaries/main/app/BitChord/lib/app/desktopApp*.jar)
           jar tf "$jar" | grep -q 'native/libbitchord_analysis.so'
           jar tf "$jar" | grep -q 'models/.*\.onnx'
+          jar tf "$jar" | grep -q 'backend/listen-together'
 
       - name: Build the AppImage
         run: |

@@ -5,11 +5,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import java.nio.file.FileSystems
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -71,10 +72,17 @@ internal object DesktopLocalMusicWatcher {
             if (registered == 0) return
 
             var pendingSince = 0L
-            while (currentScopeActive()) {
-                // Polled rather than blocked on, so cancellation is noticed and a settled burst can
-                // be reported without waiting for the next edit to arrive.
-                val key = service.poll(250, TimeUnit.MILLISECONDS)
+            while (currentCoroutineContext().isActive) {
+                // Blocks until an edit arrives; only a settling burst needs a deadline. Interruptible,
+                // so cancellation still gets through.
+                val key = runInterruptible {
+                    if (pendingSince == 0L) {
+                        service.take()
+                    } else {
+                        val remaining = pendingSince + SETTLE_MS - System.currentTimeMillis()
+                        service.poll(remaining.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+                    }
+                }
                 if (key != null) {
                     val interesting = key.pollEvents().any { event ->
                         val changed = event.context() as? Path ?: return@any false
@@ -91,12 +99,6 @@ internal object DesktopLocalMusicWatcher {
         } finally {
             runCatching { service.close() }
         }
-    }
-
-    private suspend fun currentScopeActive(): Boolean {
-        // A cheap suspension point, so the loop is cancellable between polls.
-        delay(1)
-        return kotlin.coroutines.coroutineContext[Job]?.isActive != false
     }
 
     /** Registers [root] and everything under it, returning how many directories were taken. */

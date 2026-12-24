@@ -87,7 +87,8 @@ internal fun DesktopNowPlaying(
     song: Song,
     isPlaying: Boolean,
     isLoading: Boolean,
-    positionMs: Long,
+    /** Read only by the seek row, so a playhead tick recomposes nothing else. */
+    positionMs: () -> Long,
     durationMs: Long,
     shuffle: Boolean,
     repeatMode: DesktopRepeatMode,
@@ -137,10 +138,6 @@ internal fun DesktopNowPlaying(
         label = "playerPanelFraction",
     )
     val tint = desktopPlayingTint()
-    val fraction = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    // The knob follows the drag, not the playhead: a scrub that lags behind the hand feels broken.
-    var dragging by remember { mutableStateOf(false) }
-    var dragValue by remember { mutableFloatStateOf(0f) }
 
     Box(Modifier.fillMaxSize()) {
         // The record's own colours, behind everything: the mesh of the sleeve, a radial breath
@@ -227,25 +224,7 @@ internal fun DesktopNowPlaying(
                     modifier = Modifier.width(420.dp).height(54.dp),
                 )
                 Spacer(Modifier.height(14.dp))
-                Row(
-                    Modifier.width(420.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(timeLabel(if (dragging) dragValue else fraction, durationMs), color = DesktopSecondary, style = MaterialTheme.typography.labelSmall)
-                    DesktopThinSlider(
-                        value = if (dragging) dragValue else fraction,
-                        onValueChange = { dragValue = it; dragging = true },
-                        onValueChangeFinished = {
-                            dragging = false
-                            onSeek((dragValue * durationMs).toLong())
-                        },
-                        modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                        mixing = isPlaying && mixing,
-                        idleHeight = 5.dp,
-                        activeHeight = 9.dp,
-                    )
-                    Text(timeLabel(1f, durationMs), color = DesktopSecondary, style = MaterialTheme.typography.labelSmall)
-                }
+                PlayerSeekRow(positionMs, durationMs, mixing = isPlaying && mixing, onSeek = onSeek)
                 Spacer(Modifier.height(16.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -423,6 +402,39 @@ internal fun DesktopNowPlaying(
         ) {
             Icon(Icons.Rounded.Close, "Close", tint = DesktopSecondary, modifier = Modifier.size(20.dp))
         }
+    }
+}
+
+@Composable
+private fun PlayerSeekRow(
+    positionMs: () -> Long,
+    durationMs: Long,
+    mixing: Boolean,
+    onSeek: (Long) -> Unit,
+) {
+    // The knob follows the drag, not the playhead: a scrub that lags behind the hand feels broken.
+    var dragging by remember { mutableStateOf(false) }
+    var dragValue by remember { mutableFloatStateOf(0f) }
+    val fraction = if (durationMs > 0) (positionMs().toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val shown = if (dragging) dragValue else fraction
+    Row(
+        Modifier.width(420.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(timeLabel(shown, durationMs), color = DesktopSecondary, style = MaterialTheme.typography.labelSmall)
+        DesktopThinSlider(
+            value = shown,
+            onValueChange = { dragValue = it; dragging = true },
+            onValueChangeFinished = {
+                dragging = false
+                onSeek((dragValue * durationMs).toLong())
+            },
+            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+            mixing = mixing,
+            idleHeight = 5.dp,
+            activeHeight = 9.dp,
+        )
+        Text(timeLabel(1f, durationMs), color = DesktopSecondary, style = MaterialTheme.typography.labelSmall)
     }
 }
 

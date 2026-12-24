@@ -23,6 +23,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Write local.properties
@@ -43,6 +48,7 @@ jobs:
           jar=$(ls desktopApp/build/compose/binaries/main/app/BitMusic/lib/app/desktopApp*.jar 2>/dev/null || ls desktopApp/build/compose/binaries/main/app/BitChord/lib/app/desktopApp*.jar)
           jar tf "$jar" | grep -q 'native/libbitchord_analysis.so'
           jar tf "$jar" | grep -q 'models/.*\.onnx'
+          jar tf "$jar" | grep -q 'backend/listen-together'
 
       - name: Upload test reports
         if: failure()
@@ -158,3 +164,31 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+
+  policy:
+    name: Repository policy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Desktop-only, attribution and no placeholder comments
+        run: bash scripts/check-repo-policy.sh
+
+      - name: Pull request branch rules
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: bash scripts/check-pr-branches.sh "$BASE_REF" "$HEAD_REF"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Native JSON uses '.' decimals under a comma locale
+        run: |
+          sudo locale-gen de_DE.UTF-8
+          g++ -std=c++17 -O1 -I native -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/linux" \
+            native/analyzer/tests/json_locale_test.cpp native/analyzer/*.cpp -o /tmp/json_locale_test
+          /tmp/json_locale_test de_DE.UTF-8

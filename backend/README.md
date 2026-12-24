@@ -339,6 +339,7 @@ Every one of these is optional — `config/config.go` carries the same defaults.
 | `JAM_TRUST_PROXY` | `false` | Read `X-Forwarded-For` for rate limiting only when a trusted proxy terminates requests. |
 | `JAM_PUBLIC_ORIGIN` | *(none)* | Public origin emitted verbatim in invite deep links, e.g. `https://party.example.com`. Set it when TLS terminates upstream and `X-Forwarded-Proto` may be rewritten or dropped along the way. |
 | `PORT` | `8000` | Port the server listens on. |
+| `JAM_BIND_ADDR` | `0.0.0.0` | Interface to listen on. The desktop app's built-in server uses `127.0.0.1` unless this is already set. |
 
 ## Layout
 

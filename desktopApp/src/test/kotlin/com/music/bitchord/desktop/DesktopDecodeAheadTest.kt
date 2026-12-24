@@ -2,9 +2,13 @@ package com.music.bitchord.desktop
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DesktopDecodeAheadTest {
@@ -102,6 +106,38 @@ class DesktopDecodeAheadTest {
         reader.seek(0)
         assertEquals(0f, reader.readSamples()!![0])
         reader.close()
+    }
+
+    @Test
+    fun `a stalled wait can be abandoned without ending the track`() {
+        val source = CountingSource(blocks = 10)
+        val stall = CountDownLatch(1)
+        source.stall = stall
+        val abandon = AtomicBoolean(false)
+        val reader = DesktopDecodeAhead(
+            source = source,
+            outputFormat = DesktopPcmFormat(44_100, 2, 4, isFloat = true),
+            durationUs = null,
+            measuredFormat = null,
+            aheadSamples = 16,
+            abandonWait = abandon::get,
+        )
+        val waker = thread {
+            while (!reader.isStarved) Thread.sleep(5)
+            abandon.set(true)
+            reader.wake()
+        }
+        assertSame(DesktopDecodeAhead.ABANDONED, reader.readSamples())
+        assertEquals(0, reader.sampleCount)
+        waker.join()
+
+        abandon.set(false)
+        source.stall = null
+        stall.countDown()
+        assertEquals(0f, reader.readSamples()!![0])
+        reader.close()
+        reader.join(2_000)
+        assertFalse(reader.isAlive)
     }
 
     @Test

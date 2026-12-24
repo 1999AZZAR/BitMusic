@@ -1,7 +1,9 @@
 package com.music.bitchord.desktop
 
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import kotlin.io.path.extension
@@ -32,6 +34,21 @@ internal object DesktopMediaCache {
     /** Where [url] would be written, whether or not it has been. */
     fun pathFor(url: String, extension: String): Path =
         directory.resolve("${digest(url)}.$extension")
+
+    /** Has [write] fill a temporary file beside [target], and moves it there only if it succeeds. */
+    fun writeAtomically(target: Path, write: (Path) -> Unit) {
+        val part = Files.createTempFile(target.parent, "${target.fileName}.", ".part")
+        try {
+            write(part)
+            try {
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (unsupported: AtomicMoveNotSupportedException) {
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(part)
+        }
+    }
 
     /** What the cache is currently holding, in bytes. */
     fun sizeBytes(): Long = files().sumOf { runCatching { Files.size(it) }.getOrDefault(0L) }
