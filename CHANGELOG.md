@@ -2,6 +2,12 @@
 
 All notable changes to BitMusic are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **Linux local packages:** builds made with a Nix or distro JDK aborted in the launcher at startup ("pure virtual method called") and depended on `/nix/store` paths. `local-release.sh` now prefers a Temurin 21 JDK, and packaging fails when the launcher would be affected. Published releases were not affected.
+
 ## [1.4.5] - 2026-12-14
 
 ### Fixed
