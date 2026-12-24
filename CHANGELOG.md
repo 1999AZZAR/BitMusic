@@ -4,6 +4,8 @@ All notable changes to BitMusic are documented here.
 
 ## [Unreleased]
 
+## [1.4.6] - 2026-12-24
+
 ### Changed
 
 - **Smaller Linux package:** dropped other platforms' native libraries, unused FFmpeg parts, the unused vocal model and unreferenced icons (464 MB to 361 MB installed).
