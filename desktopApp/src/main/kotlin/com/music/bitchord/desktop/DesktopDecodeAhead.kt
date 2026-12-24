@@ -36,6 +36,8 @@ internal class DesktopDecodeAhead(
     /** How far ahead to decode, in samples across all channels. */
     private val aheadSamples: Int = outputFormat.sampleRate * outputFormat.channels * AHEAD_SECONDS,
     name: String = "BitMusic-Decode",
+    /** Whether a blocked [readSamples] should give up, checked on entry and on every [wake]. */
+    private val abandonWait: () -> Boolean = { false },
 ) {
 
     private val lock = ReentrantLock()
@@ -58,6 +60,12 @@ internal class DesktopDecodeAhead(
     var sampleCount: Int = 0
         private set
 
+    /** True while [readSamples] is blocked on the decoder. */
+    @Volatile var isStarved = false
+        private set
+
+    val isAlive: Boolean get() = worker.isAlive
+
     private val worker = Thread(::decodeLoop, name).apply {
         isDaemon = true
         // Above the UI, below the audio thread itself.
@@ -65,11 +73,19 @@ internal class DesktopDecodeAhead(
         start()
     }
 
-    /** The next decoded block, waiting for the decoder only if it has fallen behind. */
+    /**
+     * The next decoded block, waiting for the decoder only if it has fallen behind. Null at the
+     * end; [ABANDONED] if the wait was given up with nothing decoded.
+     */
     fun readSamples(): FloatArray? = lock.withLock {
         if (queue.isEmpty() && !ended && !closed) {
             val waitedFrom = System.nanoTime()
-            while (queue.isEmpty() && !ended && !closed) ready.await()
+            isStarved = true
+            try {
+                while (queue.isEmpty() && !ended && !closed && !abandonWait()) ready.await()
+            } finally {
+                isStarved = false
+            }
             val waitedMs = (System.nanoTime() - waitedFrom) / 1_000_000
             if (started && waitedMs >= STARVED_LOG_MS) {
                 DesktopTrackLog.log("decode-ahead ran dry: the audio thread waited ${waitedMs}ms for the decoder")
@@ -78,13 +94,21 @@ internal class DesktopDecodeAhead(
         val block = queue.removeFirstOrNull()
         if (block == null) {
             sampleCount = 0
-            return null
+            return if (ended || closed) null else ABANDONED
         }
         queuedSamples -= block.size
         started = true
         wake.signal()
         sampleCount = block.size
         block
+    }
+
+    /** Makes a blocked [readSamples] check [abandonWait] again. */
+    fun wake() = lock.withLock { ready.signalAll() }
+
+    /** Waits up to [timeoutMs] for the decode thread to finish after [close]. */
+    fun join(timeoutMs: Long) {
+        if (timeoutMs > 0) worker.join(timeoutMs)
     }
 
     /** Moves to [micros]; whatever was decoded ahead of the old position is thrown away. */
@@ -162,11 +186,13 @@ internal class DesktopDecodeAhead(
         }
     }
 
-    private companion object {
+    companion object {
+        val ABANDONED = FloatArray(0)
+
         /** Long enough to ride out a slow range request or a reconnect. */
-        const val AHEAD_SECONDS = 8
+        private const val AHEAD_SECONDS = 8
 
         /** Waits shorter than this are ordinary scheduling, not a network stall worth logging. */
-        const val STARVED_LOG_MS = 20L
+        private const val STARVED_LOG_MS = 20L
     }
 }

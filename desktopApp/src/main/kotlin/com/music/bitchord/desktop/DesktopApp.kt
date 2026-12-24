@@ -199,6 +199,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -632,10 +633,9 @@ fun BitChordDesktopApp() {
     val downloadQueue by DesktopDownloadQueue.active.collectAsState()
     val downloadInProgress = downloadQueue.keys
     var playlists by remember { mutableStateOf(persistence.playlists()) }
-    var statsRevision by remember { mutableStateOf(0L) }
     var replayPeriod by remember { mutableStateOf(DesktopReplayPeriod.ALL_TIME) }
     val replayHolder = remember { DesktopAccounts.active()?.name.orEmpty() }
-    var replaySummary by remember { mutableStateOf(DesktopListeningStats.summary()) }
+    var replaySummary by remember { mutableStateOf(DesktopReplaySummary()) }
     var statsCountedSongs by remember { mutableStateOf<Set<String>>(emptySet()) }
     var playlistTarget by remember { mutableStateOf<Song?>(null) }
     // One busy flag and one message for every playlist edit: only one of them can be in flight,
@@ -700,7 +700,12 @@ fun BitChordDesktopApp() {
     // The blob backdrop the mesh replaced, kept as an opt-out.
     var legacyMeshGradient by remember { mutableStateOf(persistence.boolean("legacy_mesh_gradient", false)) }
     var animatedCanvas by remember { mutableStateOf(persistence.boolean("animated_canvas", true)) }
-    var spotifyCanvasCookie by remember { mutableStateOf(DesktopSpotifyToken.cookie()) }
+    var spotifyCanvasCookie by remember { mutableStateOf("") }
+    // A keyring lookup can stall, so it stays off the UI thread.
+    LaunchedEffect(Unit) {
+        val stored = withContext(Dispatchers.IO) { DesktopSpotifyToken.cookie() }
+        if (spotifyCanvasCookie.isEmpty()) spotifyCanvasCookie = stored
+    }
     // Held here rather than by the Integrations page, so leaving the page does not close the
     // sign-in window.
     var spotifySignInJob by remember { mutableStateOf<Job?>(null) }
@@ -838,7 +843,7 @@ fun BitChordDesktopApp() {
         // after a process restart.
         if (DesktopListenTogether.state.value.inParty) return
         persistence.saveQueue(liveQueue.songs)
-        persistence.saveString("queue_index", liveQueue.index.toString())
+        persistence.saveQueueIndex(liveQueue.index)
     }
 
     /** Opens whatever the queue is currently pointing at. */
@@ -2101,21 +2106,32 @@ fun BitChordDesktopApp() {
                 val threshold = snapshot.durationMs.takeIf { it > 0L }?.let { minOf(it / 2L, SCROBBLE_THRESHOLD_MS) }
                     ?: SCROBBLE_THRESHOLD_MS
                 val reachedThreshold = !countedAsPlay && position >= threshold
-                DesktopListeningStats.record(snapshot.song, delta, reachedThreshold)
                 if (reachedThreshold) {
                     countedAsPlay = true
                     statsCountedSongs = statsCountedSongs + songId
                 }
-                statsRevision++
+                // The first call decodes the whole store; a pause must not drop the sample.
+                withContext(Dispatchers.IO + NonCancellable) {
+                    DesktopListeningStats.record(snapshot.song, delta, reachedThreshold)
+                }
             }
             previousPosition = position
         }
     }
-    LaunchedEffect(statsRevision) {
-        replaySummary = withContext(Dispatchers.IO) { DesktopListeningStats.summary(replayPeriod) }
+    // Pause and track change.
+    DisposableEffect(playback.song?.videoId, playback.isPlaying) {
+        onDispose { DesktopListeningStats.persistAsync() }
+    }
+    // Native work first: the audio thread and the media controls are inside FFmpeg, WASAPI and
+    // WinRT, and exiting would unload those libraries under them.
+    fun stopForQuit() {
+        playbackEngine.shutdown()
+        DesktopWindowsMedia.stop()
+        DesktopListeningStats.persist()
+        DesktopStateWriter.flush()
     }
     DisposableEffect(playbackEngine) {
-        onDispose { playbackEngine.release() }
+        onDispose { stopForQuit() }
     }
 
     /** Opens an artist's page, from a card, a search row or the player's credit. */
@@ -2682,10 +2698,7 @@ fun BitChordDesktopApp() {
                 openSettings()
             },
             onQuit = {
-                // Native work first: the audio thread and the media controls are inside FFmpeg,
-                // WASAPI and WinRT, and exitProcess would unload those libraries under them.
-                playbackEngine.shutdown()
-                DesktopWindowsMedia.stop()
+                stopForQuit()
                 exitProcess(0)
             },
         )
@@ -2736,9 +2749,14 @@ fun BitChordDesktopApp() {
         }
     }
 
-    // The charts are period-filtered at read time, so a different period is a different read.
-    LaunchedEffect(replayPeriod) {
-        replaySummary = withContext(Dispatchers.IO) { DesktopListeningStats.summary(replayPeriod) }
+    // Summarised only while something shows it. The charts are period-filtered at read time, so a
+    // different period is a different read.
+    val replayVisible = overlays.replay || destination == DesktopDestination.LIBRARY
+    LaunchedEffect(replayPeriod, replayVisible) {
+        if (!replayVisible) return@LaunchedEffect
+        DesktopListeningStats.revision.collect {
+            replaySummary = withContext(Dispatchers.IO) { DesktopListeningStats.summary(replayPeriod) }
+        }
     }
 
     // Re-scanned when the filter or the folder changes, never on first composition.
@@ -3402,21 +3420,19 @@ fun BitChordDesktopApp() {
                     }
                 },
                 topBar = { _ ->
-                    val transport by playbackEngine.state.collectAsState()
+                    // Held as State and never read here, so a playhead tick stays in the seek row.
+                    val transport = playbackEngine.state.collectAsState()
+                    val canRestart by remember(transport) {
+                        derivedStateOf { transport.value.positionMs > BACK_RESTARTS_AFTER_MS }
+                    }
                     DesktopFloatingPlayer(
                         active = !overlays.nowPlaying,
                         song = selectedSong,
                         isPlaying = playback.isPlaying,
                         isLoading = playback.isLoading,
-                        previousEnabled = liveQueue.hasPrevious ||
-                            transport.positionMs > BACK_RESTARTS_AFTER_MS,
-                        positionMs = transport.positionMs,
+                        previousEnabled = liveQueue.hasPrevious || canRestart,
+                        positionMs = { transport.value.positionMs },
                         durationMs = playback.durationMs,
-                        progress = if (playback.durationMs > 0L) {
-                            (transport.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            0f
-                        },
                         onSeek = ::seekPlayer,
                         volume = playback.volume,
                         shuffle = shuffle,
@@ -3649,12 +3665,12 @@ fun BitChordDesktopApp() {
                         // The desktop's own player: the record on the mesh of itself, the
                         // visualizer in its tint, and the same lyrics and queue panels the main
                         // window uses — beside it, as slots, so this stays out of their plumbing.
-                        val transport by playbackEngine.state.collectAsState()
+                        val transport = playbackEngine.state.collectAsState()
                         DesktopNowPlaying(
                             song = playerSong,
                             isPlaying = playback.isPlaying,
                             isLoading = playback.isLoading,
-                            positionMs = transport.positionMs,
+                            positionMs = { transport.value.positionMs },
                             durationMs = playback.durationMs,
                             shuffle = shuffle,
                             repeatMode = repeatMode,

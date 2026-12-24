@@ -40,6 +40,22 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+private val URL_IN_TEXT = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+
+/** Manifest URLs carry the same secrets as path segments that others carry in the query. */
+private val SIGNED_PATH = Regex("""/(?:expire|ei|ip|sig|signature|lsig|pot)/.*""")
+
+/** [text] with every URL cut to scheme, host and path, so no signature or token is logged. */
+fun redactUrls(text: String): String = URL_IN_TEXT.replace(text) { match ->
+    val url = match.value.trimEnd('.', ',', ':', ';', ')', ']')
+    val bare = url.substringBefore('?').substringBefore('#')
+    val scheme = bare.substringBefore("://")
+    val rest = bare.substringAfter("://")
+    val host = rest.substringBefore('/').substringAfterLast('@')
+    val path = rest.substring(rest.substringBefore('/').length).replace(SIGNED_PATH, "")
+    "$scheme://$host$path${match.value.substring(url.length)}"
+}
+
 /**
  * Turns a videoId into a URL ExoPlayer can actually stream.
  *
@@ -181,15 +197,15 @@ object StreamResolver {
                 TrackLog.w(
                     TAG,
                     "extractor fetch FAILED after ${MonotonicClock.nowMs() - requestStart}ms " +
-                        "${request.httpMethod()} ${request.url()}: ${e.javaClass.simpleName}: ${e.message}",
+                        "${request.httpMethod()} ${redactUrls(request.url())}: ${e.javaClass.simpleName}: ${redactUrls(e.message.orEmpty())}",
                 )
                 throw e
             }
             val took = MonotonicClock.nowMs() - requestStart
             if (took > SLOW_FETCH_MS) {
-                TrackLog.w(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
+                TrackLog.w(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${redactUrls(request.url())}")
             } else {
-                TrackLog.d(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
+                TrackLog.d(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${redactUrls(request.url())}")
             }
             if (response.code == 429) {
                 response.close()
@@ -478,7 +494,7 @@ object StreamResolver {
             TrackLog.w(
                 TAG,
                 "resolve hit a linkage failure for $videoId after " +
-                    "${MonotonicClock.nowMs() - resolveStart}ms: ${e.javaClass.name}: ${e.message}",
+                    "${MonotonicClock.nowMs() - resolveStart}ms: ${e.javaClass.name}: ${redactUrls(e.message.orEmpty())}",
                 e,
             )
             throw IOException("Stream resolution cannot run on this device: $e", e)
@@ -494,7 +510,7 @@ object StreamResolver {
             TrackLog.w(
                 TAG,
                 "resolve failed for $videoId after ${MonotonicClock.nowMs() - resolveStart}ms: " +
-                    "${e.javaClass.name}: ${e.message}",
+                    "${e.javaClass.name}: ${redactUrls(e.message.orEmpty())}",
                 e,
             )
             // Recorded before it is rethrown, so the retries stacked above this
@@ -530,7 +546,7 @@ object StreamResolver {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
+                TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${redactUrls(e.message.orEmpty())}")
                 return null
             } ?: return null
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
@@ -691,7 +707,7 @@ object StreamResolver {
                         ?.also { offered = true }
                 }
             }.onSuccess { return@withContext it }
-                .onFailure { TrackLog.w(TAG, "extraction found no $format for $videoId: ${it.message}") }
+                .onFailure { TrackLog.w(TAG, "extraction found no $format for $videoId: ${redactUrls(it.message.orEmpty())}") }
 
             // A rung above the ceiling beats no download at all; extraction does the same.
             found?.let { return@withContext it }
@@ -758,7 +774,7 @@ object StreamResolver {
         return runCatching {
             jsPlayerManager { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId) }
         }
-            .onFailure { TrackLog.w(TAG, "no signature timestamp: ${it.message}") }
+            .onFailure { TrackLog.w(TAG, "no signature timestamp: ${redactUrls(it.message.orEmpty())}") }
             .getOrNull()
             ?.also { cachedSignatureTimestamp = it }
     }
@@ -812,17 +828,17 @@ object StreamResolver {
             prober.newCall(builder.build()).execute().use { response ->
                 when {
                     response.code in REFUSAL_CODES -> {
-                        TrackLog.w(TAG, "probe REFUSED for $url: HTTP ${response.code}")
+                        TrackLog.w(TAG, "probe REFUSED for ${redactUrls(url)}: HTTP ${response.code}")
                         Probe.REFUSED
                     }
                     response.code !in 200..299 && response.code != 416 -> {
-                        TrackLog.w(TAG, "probe UNREACHABLE for $url: HTTP ${response.code}")
+                        TrackLog.w(TAG, "probe UNREACHABLE for ${redactUrls(url)}: HTTP ${response.code}")
                         Probe.UNREACHABLE
                     }
                     // A refusal dressed as a success: an error page, or the
                     // consent/captcha interstitial, rather than audio.
                     response.header("Content-Type")?.startsWith("audio/") != true -> {
-                        TrackLog.w(TAG, "probe REFUSED for $url: non-audio Content-Type ${response.header("Content-Type")}")
+                        TrackLog.w(TAG, "probe REFUSED for ${redactUrls(url)}: non-audio Content-Type ${response.header("Content-Type")}")
                         Probe.REFUSED
                     }
                     // Headers can arrive long before a body that never does —
@@ -830,14 +846,14 @@ object StreamResolver {
                     // Insisting on the bytes is the point: a trickle that
                     // yields its first byte and stalls is a failure too.
                     response.body?.source()?.request(PROBE_READ_BYTES) != true -> {
-                        TrackLog.w(TAG, "probe UNREACHABLE for $url: stalled body read")
+                        TrackLog.w(TAG, "probe UNREACHABLE for ${redactUrls(url)}: stalled body read")
                         Probe.UNREACHABLE
                     }
                     else -> Probe.OK
                 }
             }
         } catch (e: Exception) {
-            TrackLog.w(TAG, "probe failed: ${e.message}")
+            TrackLog.w(TAG, "probe failed: ${redactUrls(e.message.orEmpty())}")
             Probe.UNREACHABLE
         }
     }
@@ -964,7 +980,7 @@ object StreamResolver {
                 // is the last thing standing between the listener and silence.
                 TrackLog.w(
                     TAG,
-                    "extraction attempt ${attempt + 1} of $EXTRACTION_ATTEMPTS failed for $videoId: ${e.message}",
+                    "extraction attempt ${attempt + 1} of $EXTRACTION_ATTEMPTS failed for $videoId: ${redactUrls(e.message.orEmpty())}",
                 )
                 failure = e
             }

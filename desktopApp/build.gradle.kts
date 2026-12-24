@@ -1,6 +1,9 @@
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import org.gradle.api.artifacts.transform.CacheableTransform
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -41,6 +44,7 @@ val targetOs: String = (providers.gradleProperty("bitchord.target").orNull ?: wh
 
 val hostArch = System.getProperty("os.arch").lowercase()
 val isArm64 = hostArch == "aarch64" || hostArch == "arm64"
+val isLinuxX64Build = targetOs == "linux" && !isArm64
 
 // Windows installer metadata requires MAJOR.MINOR.BUILD even though the app's public version is
 // intentionally displayed without a patch number (1.0 rather than 1.0.0).
@@ -84,13 +88,73 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+/** Repackages a dependency jar without the entries matching the rule for its file name. */
+@CacheableTransform
+abstract class StripJarEntries : TransformAction<StripJarEntries.Rules> {
+    interface Rules : TransformParameters {
+        /** Jar file name regex to the regex of entry names to drop. */
+        @get:Input
+        val drop: MapProperty<String, String>
+    }
+
+    @get:InputArtifact
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val inputJar: Provider<FileSystemLocation>
+
+    override fun transform(outputs: TransformOutputs) {
+        val source = inputJar.get().asFile
+        val rule = parameters.drop.get().entries.firstOrNull { Regex(it.key).matches(source.name) }
+        if (rule == null) {
+            outputs.file(inputJar)
+            return
+        }
+        val dropped = Regex(rule.value)
+        ZipFile(source).use { zip ->
+            ZipOutputStream(outputs.file(source.name).outputStream().buffered()).use { out ->
+                zip.entries().asSequence().filterNot { dropped.matches(it.name) }.forEach { entry ->
+                    out.putNextEntry(ZipEntry(entry.name).apply { time = 315_532_800_000L })
+                    zip.getInputStream(entry).use { it.copyTo(out) }
+                    out.closeEntry()
+                }
+            }
+        }
+    }
+}
+
+// Linux x86_64 packages carry only their own natives. Other targets resolve the jars untouched.
+if (isLinuxX64Build) {
+    val strippedNatives = Attribute.of("com.music.bitmusic.natives-stripped", Boolean::class.javaObjectType)
+    dependencies {
+        attributesSchema { attribute(strippedNatives) }
+        artifactTypes.maybeCreate("jar").attributes.attribute(strippedNatives, false)
+        registerTransform(StripJarEntries::class.java) {
+            from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "jar").attribute(strippedNatives, false)
+            to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "jar").attribute(strippedNatives, true)
+            parameters.drop.set(
+                mapOf(
+                    """onnxruntime-[\d.]+\.jar""" to """ai/onnxruntime/native/(?!linux-x64/).*""",
+                    """sqlite-jdbc-.*\.jar""" to """org/sqlite/native/(?!Linux/x86_64/).*""",
+                    """quickjs.*\.jar""" to """jni/(?!linux_x64/).*""",
+                    """junixsocket-native-common-.*\.jar""" to """lib/(?!amd64-Linux-clang/).*""",
+                    """jna-\d.*\.jar""" to """com/sun/jna/(?!linux-x86-64/)[^/]+/[^/]+\.(so|a|dll|jnilib)""",
+                    // Only avdevice and the two command-line tools link avfilter or avdevice, and
+                    // the app calls the libraries in-process.
+                    """ffmpeg-.*-linux-x86_64\.jar""" to
+                        """org/bytedeco/ffmpeg/linux-x86_64/(ffmpeg|ffprobe|lib(jni)?av(filter|device)\.so.*)""",
+                ),
+            )
+        }
+    }
+    configurations.named("runtimeClasspath") { attributes.attribute(strippedNatives, true) }
+}
+
 dependencies {
     // Already on the classpath through the NewPipe extractor.
     implementation("org.jsoup:jsoup:1.22.2")
     implementation("com.google.zxing:core:3.5.3")
 
     implementation(project(":shared"))
-    // Its own copy of the player and pages; the phone and TV keep :sharedUi.
+    // The player and pages, plus the Material icons the sources actually use.
     implementation(project(":desktopUi"))
     // BotGuard, for the PoTokens YouTube's web clients need: the phone runs it in an Android
     // WebView, the desktop in JavaFX's (WebKit). Per-platform jars carry the natives.
@@ -126,7 +190,6 @@ dependencies {
     implementation(compose.foundation)
     implementation(compose.material3)
     implementation(compose.components.resources)
-    implementation(compose.materialIconsExtended)
     // The Skiko runtime rides in on this, and Skiko is per-platform.
     implementation(
         when (targetOs) {
@@ -214,8 +277,8 @@ val crossBuildingForWindows = targetOs == "windows" && !hostIsWindows
  * executable, and it fails only at exec time — which surfaces as a build failure rather than as the
  * missing-tool path this build already handles.
  */
-fun runs(tool: File): Boolean = runCatching {
-    val process = ProcessBuilder(tool.absolutePath, "--version")
+fun runs(tool: File, probe: String = "--version"): Boolean = runCatching {
+    val process = ProcessBuilder(tool.absolutePath, probe)
         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()
@@ -227,7 +290,7 @@ fun runs(tool: File): Boolean = runCatching {
     }
 }.getOrDefault(false)
 
-fun findOnPath(tool: String): File? {
+fun findOnPath(tool: String, probe: String = "--version"): File? {
     // Windows keeps the extension on the file and off the command line, so a bare name matches
     // nothing on disk: PATHEXT is the list a shell would have tried.
     val names = if (!hostIsWindows) {
@@ -244,7 +307,7 @@ fun findOnPath(tool: String): File? {
         .filter(String::isNotBlank)
         .flatMap { directory -> names.map { File(directory, it) } }
         // A PATHEXT match is executable by definition, and Windows' own canExecute is unreliable.
-        .firstOrNull { it.isFile && (hostIsWindows || it.canExecute()) && runs(it) }
+        .firstOrNull { it.isFile && (hostIsWindows || it.canExecute()) && runs(it, probe) }
 }
 
 fun cmakeBinary(): String = findOnPath("cmake")?.absolutePath ?: "cmake"
@@ -377,8 +440,66 @@ val buildWindowNative by tasks.registering {
     }
 }
 
+val partyServerDir = layout.buildDirectory.dir("party-server/$targetOs")
+
+/** Go has no `--version` flag, so it is probed with its own subcommand. */
+fun goBinary(): File? = findOnPath("go", "version")
+
+/** The Listen Together server bundled with Linux builds, compiled from backend/. */
+val buildPartyServer by tasks.registering {
+    val source = rootProject.file("backend")
+    val binary = partyServerDir.map { it.file("listen-together") }
+    inputs.files(
+        fileTree(source) {
+            include("**/*.go", "go.mod", "go.sum")
+            exclude("**/*_test.go")
+        },
+    ).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.file(binary)
+    onlyIf {
+        val found = targetOs == "linux" && goBinary() != null
+        if (targetOs == "linux" && !found) {
+            logger.lifecycle("no usable go: compiling without the Listen Together server; packaging will fail.")
+        }
+        found
+    }
+    doLast {
+        val go = goBinary() ?: error("Go disappeared while building the party server")
+        providers.exec {
+            workingDir = source
+            commandLine(
+                go.absolutePath, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w",
+                "-o", binary.get().asFile.absolutePath, ".",
+            )
+            // Static, so the binary never links against the build machine's libc.
+            environment("CGO_ENABLED", "0")
+            environment("GOOS", "linux")
+            environment("GOARCH", "amd64")
+        }.result.get().assertNormalExitValue()
+    }
+}
+
+val requirePartyServerToolchain by tasks.registering {
+    onlyIf { targetOs == "linux" }
+    doLast {
+        check(goBinary() != null) {
+            "Go is required to package the Linux build: install the version in backend/go.mod " +
+                "(a Gradle daemon started before it was on PATH may be in use: ./gradlew --stop)."
+        }
+    }
+}
+
+tasks.matching {
+    it.name.startsWith("package") || (it.name.startsWith("create") && it.name.endsWith("Distributable"))
+}.configureEach {
+    dependsOn(requirePartyServerToolchain)
+}
+
 tasks.named<ProcessResources>("processResources") {
-    dependsOn(buildAnalysisNative, buildWindowNative)
+    dependsOn(buildAnalysisNative, buildWindowNative, buildPartyServer)
+    if (targetOs == "linux") {
+        from(partyServerDir) { into("backend") }
+    }
     from(analysisNativeDir) {
         include("*.so", "*.dll", "*.dylib")
         into("native")
@@ -390,6 +511,8 @@ tasks.named<ProcessResources>("processResources") {
     // The Automix models, decoupled into root native/models.
     from(rootProject.file("native/models")) {
         include("*.onnx")
+        // Nothing constructs VocalTracker on the desktop.
+        if (isLinuxX64Build) exclude("vocals_umxhq_int8.onnx")
         into("models")
     }
 }

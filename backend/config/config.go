@@ -38,6 +38,13 @@ func getCSV(key string, fallback string) []string {
 	return res
 }
 
+func getString(key, fallback string) string {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+		return val
+	}
+	return fallback
+}
+
 func getBool(key string, fallback bool) bool {
 	val := os.Getenv(key)
 	if val == "" {
@@ -100,6 +107,7 @@ var (
 	TrustProxy          = getBool("JAM_TRUST_PROXY", false)
 	PublicOrigin        = getOrigin("JAM_PUBLIC_ORIGIN")
 	Port                = getInt("PORT", 8000)
+	BindAddr            = getString("JAM_BIND_ADDR", "0.0.0.0")
 )
 
 // Open-app heartbeats. The interval is handed back on every ping, so it can be

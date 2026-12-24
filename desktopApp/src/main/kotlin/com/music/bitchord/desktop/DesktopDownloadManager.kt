@@ -4,17 +4,21 @@ import com.music.bitchord.data.model.Song
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import java.net.URI
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 
 /** Downloads resolved audio into the user's own BitChord folder. */
 object DesktopDownloadManager {
-    private val activeJobs = ConcurrentHashMap<String, Job>()
+    /** One writer per partial file: a cancelled transfer can outlive the request that replaces it. */
+    private val partLocks = ConcurrentHashMap<Path, Mutex>()
 
     /** Keeps an interrupted transfer in place and resumes it when the user tries again. */
     suspend fun download(
@@ -22,8 +26,6 @@ object DesktopDownloadManager {
         quality: String = DesktopPersistence().string("download_quality", "LOSSLESS"),
         onProgress: (downloaded: Long, total: Long?) -> Unit = { _, _ -> },
     ): Result<Song> {
-        val job = currentCoroutineContext()[Job]
-        if (job != null) activeJobs[song.videoId] = job
         return try {
             require(song.localPath == null) { "This track is already local" }
             val stream = DesktopMusicSources.resolve(song, quality, forDownload = true).getOrThrow()
@@ -38,88 +40,140 @@ object DesktopDownloadManager {
             // KB of XML as `.flac`. Its segments are fMP4, so it can only become FLAC or M4A.
             val manifest = DesktopManifestDownload.isManifest(stream)
             val extension = stream.format.fileExtension().let { if (manifest && it != "flac") "m4a" else it }
-            val target = directory.resolve("$safeName.$extension")
-            val temporary = directory.resolve(".$safeName.$extension.part")
-            if (Files.isRegularFile(target) && Files.size(target) > 0L) {
-                return Result.success(song.copy(localUri = target.toUri().toString(), localPath = target.toString()))
-            }
+            val temporary = directory.resolve(partName(song.videoId, quality, extension, stream))
 
-            if (manifest) {
-                // Segments are fetched and joined whole, so there is no partial file to resume.
-                Files.deleteIfExists(temporary)
-                Files.newOutputStream(temporary).buffered().use { output ->
-                    DesktopManifestDownload.save(
-                        stream,
-                        extension,
-                        output,
-                        tempDir = java.io.File(System.getProperty("java.io.tmpdir")),
-                        userAgent = DOWNLOAD_USER_AGENT,
-                    ) { done, total -> onProgress(done, total) }
+            val target = partLocks.getOrPut(temporary) { Mutex() }.withLock {
+                // The plain name may belong to another version of this track, so only the
+                // id-tagged one is known to be this recording.
+                val tagged = taggedTarget(directory, safeName, extension, song.videoId)
+                if (hasContent(tagged)) return@withLock tagged
+                if (manifest) {
+                    // Segments are fetched and joined whole, so there is no partial file to resume.
+                    Files.newOutputStream(temporary).buffered().use { output ->
+                        DesktopManifestDownload.save(
+                            stream,
+                            extension,
+                            output,
+                            tempDir = java.io.File(System.getProperty("java.io.tmpdir")),
+                            userAgent = DOWNLOAD_USER_AGENT,
+                        ) { done, total -> onProgress(done, total) }
+                    }
+                } else {
+                    fetchToPart(stream.url, stream.headers, temporary, onProgress)
                 }
                 check(Files.size(temporary) > 0L) { "Download failed: nothing was sent" }
-                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
-                return Result.success(song.copy(localUri = target.toUri().toString(), localPath = target.toString()))
-            }
-
-            val existing = if (Files.isRegularFile(temporary)) Files.size(temporary) else 0L
-            val request = DesktopDownloadHttp.request(
-                stream.url,
-                DOWNLOAD_USER_AGENT,
-                stream.headers,
-                rangeFrom = existing.takeIf { it > 0L },
-            )
-            DesktopDownloadHttp.client.newCall(request).execute().use { response ->
-                check(response.isSuccessful) { "Download failed (HTTP ${response.code})" }
-                val body = response.body
-                val append = existing > 0L && response.code == HTTP_PARTIAL
-                val offset = if (append) existing else 0L
-                val total = response.header("Content-Range")
-                    ?.substringAfterLast('/')
-                    ?.toLongOrNull()
-                    ?.takeIf { it > 0L }
-                    ?: body.contentLength().takeIf { it > 0L }?.let { it + offset }
-                if (!append && existing > 0L) Files.deleteIfExists(temporary)
-                Files.newOutputStream(
-                    temporary,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                    if (append) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING,
-                ).use { output ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        var downloaded = offset
-                        onProgress(downloaded, total)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, total)
-                        }
-                    }
-                }
-            }
-            check(Files.size(temporary) > 0L) { "Download failed: nothing was sent" }
-            runCatching {
-                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            }.getOrElse {
-                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+                commit(temporary, directory, safeName, extension, song.videoId)
             }
             Result.success(song.copy(localUri = target.toUri().toString(), localPath = target.toString()))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             Result.failure(failure)
-        } finally {
-            if (job != null) activeJobs.remove(song.videoId, job)
         }
     }
 
-    fun cancel(videoId: String) {
-        activeJobs[videoId]?.cancel(CancellationException("Download cancelled"))
+    /**
+     * The partial file's name, distinct for every recording and format so a resume never splices two.
+     * The URL is left out: signed ones change on each resolve.
+     */
+    internal fun partName(videoId: String, quality: String, extension: String, stream: DesktopStream): String {
+        val format = stream.format
+        val identity = listOf(
+            videoId, stream.sourceId, quality, extension, format.codec, format.kbps,
+            format.sampleRateHz, format.bitDepth, format.channels, stream.isDolbyAtmos,
+        ).joinToString("|")
+        return ".${digest(identity)}.part"
     }
+
+    /** Appends to [part] from where it stops, or starts it over when the server cannot continue it. */
+    internal suspend fun fetchToPart(
+        url: String,
+        headers: Map<String, String>,
+        part: Path,
+        onProgress: (downloaded: Long, total: Long?) -> Unit,
+    ) {
+        val existing = if (Files.isRegularFile(part)) Files.size(part) else 0L
+        val request = DesktopDownloadHttp.request(
+            url,
+            DOWNLOAD_USER_AGENT,
+            headers,
+            rangeFrom = existing.takeIf { it > 0L },
+        )
+        val restart = DesktopDownloadHttp.client.newCall(request).execute().use { response ->
+            val contentRange = response.header("Content-Range")
+            val rangeTotal = contentRange?.substringAfterLast('/')?.toLongOrNull()
+            if (existing > 0L && response.code == HTTP_RANGE_NOT_SATISFIABLE) {
+                // Nothing left past a complete file; any other length means it is not this file.
+                if (rangeTotal != existing) return@use true
+                onProgress(existing, existing)
+                return@use false
+            }
+            check(response.isSuccessful) { "Download failed (HTTP ${response.code})" }
+            val append = existing > 0L && response.code == HTTP_PARTIAL
+            if (append && contentRange?.substringAfter(' ')?.substringBefore('-')?.toLongOrNull() != existing) {
+                return@use true
+            }
+            val body = response.body
+            val offset = if (append) existing else 0L
+            val total = rangeTotal?.takeIf { it > 0L }
+                ?: body.contentLength().takeIf { it > 0L }?.let { it + offset }
+            Files.newOutputStream(
+                part,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                if (append) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING,
+            ).use { output ->
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var downloaded = offset
+                    onProgress(downloaded, total)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        onProgress(downloaded, total)
+                    }
+                }
+            }
+            false
+        }
+        if (restart) {
+            Files.delete(part)
+            fetchToPart(url, headers, part, onProgress)
+        }
+    }
+
+    /**
+     * Moves a finished [part] to "name.ext", or to "name [id].ext" when that is taken. Synchronized,
+     * so two versions finishing together cannot both claim the plain name.
+     */
+    @Synchronized
+    internal fun commit(part: Path, directory: Path, name: String, extension: String, videoId: String): Path {
+        val plain = directory.resolve("$name.$extension")
+        val target = if (hasContent(plain)) taggedTarget(directory, name, extension, videoId) else plain
+        try {
+            Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (unsupported: AtomicMoveNotSupportedException) {
+            Files.move(part, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+        return target
+    }
+
+    private fun taggedTarget(directory: Path, name: String, extension: String, videoId: String): Path {
+        val safeId = videoId.replace(ILLEGAL_FILENAME, "_")
+        val tag = if (safeId.length <= MAX_TAG_LENGTH) safeId else digest(videoId)
+        return directory.resolve("$name [$tag].$extension")
+    }
+
+    private fun hasContent(path: Path): Boolean = Files.isRegularFile(path) && Files.size(path) > 0L
+
+    private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+        .take(32)
 
     /**
      * The file saved for [song], or null when the record has outlived it.
@@ -172,6 +226,8 @@ object DesktopDownloadManager {
     }
 
     private const val HTTP_PARTIAL = 206
+    private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+    private const val MAX_TAG_LENGTH = 32
     private const val DOWNLOAD_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"

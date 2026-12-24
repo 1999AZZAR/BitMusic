@@ -19,9 +19,14 @@ internal object DesktopScrobbleSettings {
 
     private fun text(key: String) = MutableStateFlow(persistence.string(key, ""))
 
+    private val lastfmSessionSecret = DesktopSecretPreference(KEY_LASTFM_SESSION_KEY, persistence)
+    private val lastfmApiSecretSecret = DesktopSecretPreference(KEY_LASTFM_API_SECRET, persistence)
+    private val listenBrainzSecret = DesktopSecretPreference(KEY_LISTENBRAINZ_TOKEN, persistence)
+
     private val _lastfmEnabled = flag(KEY_LASTFM_ENABLED, false)
     private val _lastfmUsername = text(KEY_LASTFM_USERNAME)
-    private val _lastfmSessionKey = text(KEY_LASTFM_SESSION_KEY)
+    // Lazy, so reading an ordinary setting never waits on the keyring.
+    private val _lastfmSessionKey by lazy { MutableStateFlow(lastfmSessionSecret.load()) }
     private val _lastfmScrobble = flag(KEY_LASTFM_SCROBBLE, true)
     private val _lastfmNowPlaying = flag(KEY_LASTFM_NOW_PLAYING, true)
     private val _lastfmPrimaryArtistOnly = flag(KEY_LASTFM_PRIMARY_ARTIST, false)
@@ -30,10 +35,10 @@ internal object DesktopScrobbleSettings {
     // Android's AppSettings lets them. Signing in and scrobbling use these
     // first, and fall back to the build-time key only where they are left blank.
     private val _lastfmApiKey = text(KEY_LASTFM_API_KEY)
-    private val _lastfmApiSecret = text(KEY_LASTFM_API_SECRET)
+    private val _lastfmApiSecret by lazy { MutableStateFlow(lastfmApiSecretSecret.load()) }
 
     private val _listenBrainzEnabled = flag(KEY_LISTENBRAINZ_ENABLED, false)
-    private val _listenBrainzToken = text(KEY_LISTENBRAINZ_TOKEN)
+    private val _listenBrainzToken by lazy { MutableStateFlow(listenBrainzSecret.load()) }
     private val _listenBrainzPrimaryArtistOnly = flag(KEY_LISTENBRAINZ_PRIMARY_ARTIST, false)
 
     private val _minDuration = MutableStateFlow(persistence.int(KEY_MIN_DURATION, DEFAULT_MIN_DURATION))
@@ -42,15 +47,15 @@ internal object DesktopScrobbleSettings {
 
     val lastfmEnabled: StateFlow<Boolean> = _lastfmEnabled
     val lastfmUsername: StateFlow<String> = _lastfmUsername
-    val lastfmSessionKey: StateFlow<String> = _lastfmSessionKey
+    val lastfmSessionKey: StateFlow<String> get() = _lastfmSessionKey
     val lastfmScrobble: StateFlow<Boolean> = _lastfmScrobble
     val lastfmNowPlaying: StateFlow<Boolean> = _lastfmNowPlaying
     val lastfmPrimaryArtistOnly: StateFlow<Boolean> = _lastfmPrimaryArtistOnly
     val lastfmApiKey: StateFlow<String> = _lastfmApiKey
-    val lastfmApiSecret: StateFlow<String> = _lastfmApiSecret
+    val lastfmApiSecret: StateFlow<String> get() = _lastfmApiSecret
 
     val listenBrainzEnabled: StateFlow<Boolean> = _listenBrainzEnabled
-    val listenBrainzToken: StateFlow<String> = _listenBrainzToken
+    val listenBrainzToken: StateFlow<String> get() = _listenBrainzToken
     val listenBrainzPrimaryArtistOnly: StateFlow<Boolean> = _listenBrainzPrimaryArtistOnly
 
     val minDuration: StateFlow<Int> = _minDuration
@@ -68,7 +73,9 @@ internal object DesktopScrobbleSettings {
         write(_listenBrainzPrimaryArtistOnly, KEY_LISTENBRAINZ_PRIMARY_ARTIST, value)
 
     fun setListenBrainzToken(value: String) {
-        persistence.saveString(KEY_LISTENBRAINZ_TOKEN, value)
+        // A blank over a blank may be a locked keyring's empty field being saved back.
+        if (value == _listenBrainzToken.value) return
+        listenBrainzSecret.save(value)
         _listenBrainzToken.value = value
     }
 
@@ -78,7 +85,8 @@ internal object DesktopScrobbleSettings {
     }
 
     fun setLastfmApiSecret(value: String) {
-        persistence.saveString(KEY_LASTFM_API_SECRET, value)
+        if (value == _lastfmApiSecret.value) return
+        lastfmApiSecretSecret.save(value)
         _lastfmApiSecret.value = value
     }
 
@@ -100,7 +108,7 @@ internal object DesktopScrobbleSettings {
     /** Records a successful sign-in and turns scrobbling on, as Android does. */
     fun signedInToLastfm(username: String, sessionKey: String) {
         persistence.saveString(KEY_LASTFM_USERNAME, username)
-        persistence.saveString(KEY_LASTFM_SESSION_KEY, sessionKey)
+        lastfmSessionSecret.save(sessionKey)
         _lastfmUsername.value = username
         _lastfmSessionKey.value = sessionKey
         setLastfmEnabled(true)
@@ -109,7 +117,7 @@ internal object DesktopScrobbleSettings {
     /** Clears the session and everything that depended on it. */
     fun signOutOfLastfm() {
         persistence.saveString(KEY_LASTFM_USERNAME, "")
-        persistence.saveString(KEY_LASTFM_SESSION_KEY, "")
+        lastfmSessionSecret.save("")
         _lastfmUsername.value = ""
         _lastfmSessionKey.value = ""
         setLastfmEnabled(false)

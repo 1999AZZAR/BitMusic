@@ -6,7 +6,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.nio.file.StandardCopyOption
 import java.sql.DriverManager
 import java.util.Base64
 import javax.crypto.Cipher
@@ -97,24 +96,33 @@ internal object DesktopBrowserCookies {
     /** Reads [profile]'s YouTube cookies as a `Cookie` header value. */
     fun read(profile: Profile): Result {
         if (!Files.isReadable(profile.database)) return Result.Unavailable("its cookie store cannot be read")
-        val copy = runCatching {
-            Files.createTempFile("bitchord-cookies", ".sqlite").also {
-                Files.copy(profile.database, it, StandardCopyOption.REPLACE_EXISTING)
+        val jar = runCatching {
+            withPrivateCopy(profile.database) { copy ->
+                when (profile.family) {
+                    Family.FIREFOX -> readFirefox(copy)
+                    Family.CHROMIUM -> readChromium(copy, profile)
+                }
             }
         }.getOrElse { return Result.Unavailable("its cookie store could not be copied: ${it.message}") }
 
+        return when {
+            jar is Result.Session && !hasSigningSecret(jar.cookie) -> Result.SignedOut
+            else -> jar
+        }
+    }
+
+    /**
+     * Runs [block] on a copy of [source] that only this user can reach.
+     *
+     * The copy inherits the source's mode bits, so the privacy comes from the directory, which
+     * the JDK creates 0700. It goes as a whole because SQLite may add sidecar files beside it.
+     */
+    internal fun <T> withPrivateCopy(source: Path, block: (Path) -> T): T {
+        val directory = Files.createTempDirectory("bitchord-cookies")
         try {
-            val jar = when (profile.family) {
-                Family.FIREFOX -> readFirefox(copy)
-                Family.CHROMIUM -> readChromium(copy, profile)
-            }
-            return when {
-                jar is Result.Unavailable -> jar
-                jar is Result.Session && !hasSigningSecret(jar.cookie) -> Result.SignedOut
-                else -> jar
-            }
+            return block(Files.copy(source, directory.resolve("cookies.sqlite")))
         } finally {
-            runCatching { Files.deleteIfExists(copy) }
+            directory.toFile().deleteRecursively()
         }
     }
 

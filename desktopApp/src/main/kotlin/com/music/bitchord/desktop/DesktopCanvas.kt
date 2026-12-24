@@ -222,6 +222,16 @@ internal object DesktopCanvasCache {
         DesktopMediaCache.existing(url, "mp4")?.let { return it }
         return runCatching {
             val target = DesktopMediaCache.pathFor(url, "mp4")
+            download(url, target)
+            // The only moment the cache can be over its limit is just after a write.
+            DesktopMediaCache.trim()
+            target
+        }.onFailure { DesktopTrackLog.log("canvas: could not fetch the clip — ${it.message}") }.getOrNull()
+    }
+
+    /** Fetches [url] into [target], which only ever appears complete. */
+    internal fun download(url: String, target: java.nio.file.Path) {
+        DesktopMediaCache.writeAtomically(target) { part ->
             val response = client.send(
                 HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(30))
@@ -229,14 +239,11 @@ internal object DesktopCanvasCache {
                     .header("Accept", "*/*")
                     .GET()
                     .build(),
-                HttpResponse.BodyHandlers.ofFile(target),
+                HttpResponse.BodyHandlers.ofFile(part),
             )
             check(response.statusCode() in 200..299) { "canvas HTTP ${response.statusCode()}" }
-            check(java.nio.file.Files.size(target) > 0) { "canvas came back empty" }
-            // The only moment the cache can be over its limit is just after a write.
-            DesktopMediaCache.trim()
-            target
-        }.onFailure { DesktopTrackLog.log("canvas: could not fetch the clip — ${it.message}") }.getOrNull()
+            check(java.nio.file.Files.size(part) > 0) { "canvas came back empty" }
+        }
     }
 }
 
